@@ -1,0 +1,185 @@
+import { createHmac } from 'node:crypto';
+import type { Btn, Post } from '../shared/types.ts';
+import { toHtml, plainLength } from '../shared/markdown.ts';
+
+type Env = { DB: any; ASSETS: { fetch(r: Request): Promise<Response> }; BOT_TOKEN?: string; OWNER_ID?: string; ADMIN_KEY?: string };
+const hmac = (key: string | Buffer, data: string) => createHmac('sha256', key).update(data).digest();
+const hookSecret = (env: Env) => hmac(env.BOT_TOKEN!, 'webhook').toString('hex');
+
+async function tg(env: Env, method: string, body: Record<string, unknown>, image?: string) {
+  if (!env.BOT_TOKEN) throw new Error('Добавь BOT_TOKEN в секреты Cloudflare');
+  const form = new FormData();
+  for (const [k, v] of Object.entries(body)) if (v !== undefined) form.set(k, typeof v === 'object' ? JSON.stringify(v) : String(v));
+  if (image) {
+    const row = await env.DB.prepare('SELECT type, data FROM images WHERE name=?').bind(image).first();
+    if (!row) throw new Error('Картинка не найдена, загрузи заново');
+    form.set('file', new Blob([new Uint8Array(row.data)], { type: row.type }), image);
+  }
+  const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, { method: 'POST', body: [...form.keys()].length ? form : undefined });
+  const raw = await res.text();
+  let r: any;
+  try { r = JSON.parse(raw); } catch {
+    const t = env.BOT_TOKEN;
+    const shape = /^\d+:[\w-]{30,}$/.test(t) ? 'похож на настоящий' : 'НЕ похож на токен';
+    throw new Error(`Диагностика v3: ${method}, код ${res.status}, ответ «${raw.slice(0, 120)}», длина токена ${t.length}, формат ${shape}`);
+  }
+  if (!r.ok) throw new Error(r.description);
+  return r.result;
+}
+
+function keyboard(id: string, buttons: Btn[]) {
+  const rows: Record<number, object[]> = {};
+  for (const b of buttons) {
+    const action = b.type === 'url' ? { url: b.value }
+      : b.type === 'mention' ? { url: `https://t.me/${b.value.replace(/^@/, '')}` }
+      : b.type === 'copy' ? { copy_text: { text: b.value } }
+      : { callback_data: `${id}:${b.id}` };
+    (rows[b.row] ||= []).push({ text: b.text, ...action });
+  }
+  return { inline_keyboard: Object.keys(rows).sort((a, b) => +a - +b).map((k) => rows[+k]) };
+}
+
+function validate(p: Post) {
+  const max = p.image ? 1024 : 4096;
+  if (!p.channel.trim()) throw new Error('Укажи канал');
+  if (!p.image && !p.text.trim()) throw new Error('Пост пустой');
+  if (plainLength(p.text) > max) throw new Error(`Текст длиннее ${max} символов`);
+  for (const b of p.buttons) {
+    if (!b.text.trim()) throw new Error('У кнопки нет названия');
+    if (b.type !== 'next' && b.type !== 'swap' && !b.value.trim()) throw new Error(`Кнопка «${b.text}»: заполни значение`);
+    if (b.type === 'copy' && b.value.length > 256) throw new Error('Копируемый текст: максимум 256 символов');
+    if ((b.type === 'swap' || b.type === 'next') && !p.image) throw new Error('Для замены нужна основная картинка');
+    if (b.type === 'next' && !p.buttons.some((x) => x.type === 'swap' && x.value)) throw new Error('Для листания добавь кнопку замены с картинкой');
+  }
+}
+
+const media = (p: Post) => ({ type: 'photo', media: 'attach://file', caption: toHtml(p.text), parse_mode: 'HTML' });
+
+async function save(env: Env, p: Post) {
+  p.id ||= crypto.randomUUID().slice(0, 12);
+  const old = await env.DB.prepare('SELECT draft FROM posts WHERE id=?').bind(p.id).first();
+  p.messageId = old ? JSON.parse(old.draft).messageId : undefined;
+  await env.DB.prepare('INSERT INTO posts(id,draft) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET draft=excluded.draft').bind(p.id, JSON.stringify(p)).run();
+  return p;
+}
+
+async function publish(env: Env, p: Post) {
+  validate(p);
+  const row = await env.DB.prepare('SELECT live FROM posts WHERE id=?').bind(p.id).first();
+  const old: Post | null = row?.live ? JSON.parse(row.live) : null;
+  const reply_markup = keyboard(p.id!, p.buttons);
+  let messageId = old?.messageId;
+  if (old) {
+    if (old.channel !== p.channel) throw new Error('У опубликованного поста нельзя сменить канал');
+    if (!!old.image !== !!p.image) throw new Error('Нельзя превратить текстовый пост в пост с картинкой и наоборот');
+    const base = { chat_id: p.channel, message_id: messageId, reply_markup };
+    try {
+      if (p.image) await tg(env, 'editMessageMedia', { ...base, media: media(p) }, p.image);
+      else await tg(env, 'editMessageText', { ...base, text: toHtml(p.text), parse_mode: 'HTML' });
+    } catch (e: any) { if (!e.message.includes('not modified')) throw e; }
+  } else {
+    const base = { chat_id: p.channel, parse_mode: 'HTML', reply_markup };
+    const m = p.image ? await tg(env, 'sendPhoto', { ...base, caption: toHtml(p.text), photo: 'attach://file' }, p.image)
+      : await tg(env, 'sendMessage', { ...base, text: toHtml(p.text) });
+    messageId = m.message_id;
+  }
+  const saved = { ...p, messageId };
+  await env.DB.prepare('UPDATE posts SET draft=?, live=? WHERE id=?').bind(JSON.stringify(saved), JSON.stringify({ ...saved, current: p.image }), p.id).run();
+  return saved;
+}
+
+async function onCallback(env: Env, q: any) {
+  const answer = (text?: string) => tg(env, 'answerCallbackQuery', { callback_query_id: q.id, text });
+  const [id, btnId] = String(q.data).split(':');
+  const row = await env.DB.prepare('SELECT live FROM posts WHERE id=?').bind(id).first();
+  const p = row?.live ? JSON.parse(row.live) : null;
+  const b: Btn | undefined = p?.buttons.find((x: Btn) => x.id === btnId);
+  if (!b || !q.message) return answer('Кнопка устарела');
+  try {
+    const states: string[] = [...new Set<string>([p.image, ...p.buttons.filter((x: Btn) => x.type === 'swap' && x.value).map((x: Btn) => x.value)])];
+    const next = b.type === 'next' ? states[(states.indexOf(p.current) + 1) % states.length] : b.value || p.image;
+    if (next !== p.current) {
+      await tg(env, 'editMessageMedia', { chat_id: q.message.chat.id, message_id: q.message.message_id, media: media(p), reply_markup: keyboard(id, p.buttons) }, next);
+      p.current = next;
+      await env.DB.prepare('UPDATE posts SET live=? WHERE id=?').bind(JSON.stringify(p), id).run();
+    }
+    await answer();
+  } catch (e: any) { console.error(e.message); await answer('Не получилось заменить картинку'); }
+}
+
+function allowed(env: Env, req: Request) {
+  if (env.ADMIN_KEY && req.headers.get('x-key') === env.ADMIN_KEY) return true;
+  const q = new URLSearchParams(req.headers.get('x-init') || ''), hash = q.get('hash');
+  if (!hash || !env.BOT_TOKEN || !env.OWNER_ID) return false;
+  q.delete('hash');
+  const check = [...q].map(([k, v]) => `${k}=${v}`).sort().join('\n');
+  return hmac(hmac('WebAppData', env.BOT_TOKEN), check).toString('hex') === hash
+    && Date.now() / 1000 - Number(q.get('auth_date')) < 86400
+    && String(JSON.parse(q.get('user') || '{}').id) === env.OWNER_ID;
+}
+
+let ready = false;
+async function init(env: Env) {
+  if (ready) return;
+  await env.DB.batch([
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS posts(id TEXT PRIMARY KEY, draft TEXT, live TEXT)'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS images(name TEXT PRIMARY KEY, type TEXT, data BLOB)'),
+  ]);
+  ready = true;
+}
+
+async function handle(req: Request, env: Env, ctx: { waitUntil(p: Promise<unknown>): void }): Promise<Response> {
+  const url = new URL(req.url), path = url.pathname, json = (x: unknown) => Response.json(x);
+  if (!/^\/(api|uploads)\/|^\/telegram$/.test(path)) return env.ASSETS.fetch(req);
+  await init(env);
+  if (path === '/telegram') {
+    if (!env.BOT_TOKEN || req.headers.get('x-telegram-bot-api-secret-token') !== hookSecret(env)) return new Response('', { status: 403 });
+    const u: any = await req.json();
+    if (u.callback_query) ctx.waitUntil(onCallback(env, u.callback_query).catch((e) => console.error(e.message)));
+    return json({});
+  }
+  if (path.startsWith('/uploads/')) {
+    const row = await env.DB.prepare('SELECT type, data FROM images WHERE name=?').bind(path.slice(9)).first();
+    return row ? new Response(new Uint8Array(row.data), { headers: { 'content-type': row.type } }) : new Response('', { status: 404 });
+  }
+  if (!allowed(env, req)) return Response.json({ error: 'Нет доступа: открой из Telegram или введи ключ' }, { status: 401 });
+  if (path === '/api/bot') {
+    const me = await tg(env, 'getMe', {});
+    if (req.method === 'POST') {
+      await tg(env, 'setWebhook', { url: `${url.origin}/telegram`, secret_token: hookSecret(env), allowed_updates: ['callback_query'] });
+      await tg(env, 'setChatMenuButton', { menu_button: { type: 'web_app', text: 'Студия', web_app: { url: url.origin } } });
+    }
+    return json({ name: me.username });
+  }
+  if (path === '/api/upload') {
+    const type = req.headers.get('content-type') || '';
+    const data = await req.arrayBuffer();
+    if (type !== 'image/jpeg' || data.byteLength > 1_600_000) throw new Error('Картинка слишком большая или не JPG');
+    const name = `${crypto.randomUUID()}.jpg`;
+    await env.DB.prepare('INSERT INTO images VALUES(?,?,?)').bind(name, type, data).run();
+    return json({ name });
+  }
+  if (path === '/api/posts' && req.method === 'GET') {
+    const { results } = await env.DB.prepare('SELECT draft FROM posts ORDER BY rowid DESC').all();
+    return json(results.map((r: any) => JSON.parse(r.draft)));
+  }
+  if (path === '/api/posts') return json(await save(env, await req.json()));
+  if (path === '/api/publish') return json(await publish(env, await save(env, await req.json())));
+  if (path.startsWith('/api/posts/') && req.method === 'DELETE') {
+    await env.DB.prepare('DELETE FROM posts WHERE id=?').bind(path.slice(11)).run();
+    return json({});
+  }
+  return new Response('', { status: 404 });
+}
+
+export default {
+  fetch: (req: Request, env: Env, ctx: any) => {
+    // Секреты часто вставляют с пробелом или переносом строки в конце
+    for (const k of ['BOT_TOKEN', 'OWNER_ID', 'ADMIN_KEY'] as const) if (env[k]) env = { ...env, [k]: env[k]!.trim() };
+    return handle(req, env, ctx).catch((e: Error) => {
+      const path = new URL(req.url).pathname;
+      console.error(path, e.stack);
+      return Response.json({ error: `${e.message} [${path}]` }, { status: 400 });
+    });
+  },
+};
