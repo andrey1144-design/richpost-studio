@@ -1,0 +1,15 @@
+:root{color-scheme:dark;--bg:#181b24;--panel:#222634;--line:#343a4d;--text:#eef0f6;--accent:#7b8cff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,sans-serif}
+.app{display:flex;min-height:100vh}nav{width:140px;padding:14px;border-right:1px solid var(--line);display:flex;flex-direction:column;gap:6px}
+main{flex:1;padding:16px;min-width:0}h2{font-size:17px;margin:8px 0}section{display:flex;flex-direction:column;gap:10px;max-width:640px}
+button,input,select,textarea,.file{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 12px;min-height:40px}
+button,.file{cursor:pointer}button:disabled{opacity:.4}button.on,button.primary{background:var(--accent);border-color:var(--accent);color:#101330}
+:focus-visible,.file:focus-within{outline:2px solid var(--accent)}textarea{resize:vertical}
+.file input{position:absolute;opacity:0;width:1px;height:1px}input[type=number]{width:70px}
+.tools,.line,.kb{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.grow{flex:1;text-align:center}
+.card{border-left:3px solid var(--accent);background:#1e2230;padding:10px;display:flex;flex-direction:column;gap:8px;border-radius:4px}
+.thumb{width:40px;height:40px;object-fit:cover;border-radius:6px}.edit{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:24px;align-items:start}
+aside{position:sticky;top:16px;display:flex;flex-direction:column;gap:6px}.bubble{background:#2b3247;border-radius:14px 14px 14px 4px;overflow:hidden}
+.bubble img{display:block;width:100%}.text{padding:10px 12px;white-space:pre-wrap;overflow-wrap:anywhere}blockquote{margin:0;border-left:3px solid var(--accent);padding-left:8px}a{color:var(--accent)}
+.kb button{flex:1}.msg{border:1px solid var(--accent);border-radius:8px;padding:8px 12px}
+@media(max-width:760px){.app{flex-direction:column}nav{width:auto;flex-direction:row;align-items:center;border-right:0;border-bottom:1px solid var(--line)}.edit{grid-template-columns:1fr}aside{position:static}}
