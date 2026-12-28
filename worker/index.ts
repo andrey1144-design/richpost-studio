@@ -15,7 +15,10 @@ async function tg(env: Env, method: string, body: Record<string, unknown>, image
     if (!row) throw new Error('Картинка не найдена, загрузи заново');
     form.set('file', new Blob([new Uint8Array(row.data)], { type: row.type }), image);
   }
-  const r: any = await (await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, { method: 'POST', body: form })).json();
+  const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, { method: 'POST', body: form });
+  const raw = await res.text();
+  let r: any;
+  try { r = JSON.parse(raw); } catch { throw new Error(`Telegram вернул пустой или странный ответ (${method}, код ${res.status}). Проверь секрет BOT_TOKEN`); }
   if (!r.ok) throw new Error(r.description);
   return r.result;
 }
@@ -166,5 +169,13 @@ async function handle(req: Request, env: Env, ctx: { waitUntil(p: Promise<unknow
 }
 
 export default {
-  fetch: (req: Request, env: Env, ctx: any) => handle(req, env, ctx).catch((e: Error) => Response.json({ error: e.message }, { status: 400 })),
+  fetch: (req: Request, env: Env, ctx: any) => {
+    // Секреты часто вставляют с пробелом или переносом строки в конце
+    for (const k of ['BOT_TOKEN', 'OWNER_ID', 'ADMIN_KEY'] as const) if (env[k]) env = { ...env, [k]: env[k]!.trim() };
+    return handle(req, env, ctx).catch((e: Error) => {
+      const path = new URL(req.url).pathname;
+      console.error(path, e.stack);
+      return Response.json({ error: `${e.message} [${path}]` }, { status: 400 });
+    });
+  },
 };
