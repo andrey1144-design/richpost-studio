@@ -3,7 +3,7 @@ import type { Btn, Post } from '../shared/types.ts';
 import { toHtml, plainLength } from '../shared/markdown.ts';
 
 const blank = (): Post => ({ title: 'Новый пост', text: '', image: '', channel: '', buttons: [] });
-const types = { url: 'Ссылка', mention: 'Пользователь', copy: 'Копировать текст', swap: 'Заменить картинку', next: 'Следующая картинка' };
+const types = { url: 'Ссылка', mention: 'Пользователь', copy: 'Копировать текст', swap: 'Заменить картинку', next: 'Следующая картинка', post: 'Открыть другой экран' };
 const marks = [['Ж', '**', '**'], ['К', '*', '*'], ['Ч', '__', '__'], ['З', '~~', '~~'], ['Ссылка', '[', '](https://)'], ['Цитата', '> ', ''], ['Список', '- ', '']];
 
 async function api(path: string, init: RequestInit = {}) {
@@ -54,7 +54,8 @@ export default function App() {
   const move = (i: number, d: number) => { const b = [...post.buttons]; [b[i], b[i + d]] = [b[i + d], b[i]]; set({ buttons: b }); };
   const open = (p: Post) => { setPost(p); setShown(''); setMsg(''); setTab('edit'); };
   const click = (b: Btn) => {
-    if (b.type === 'swap') setShown(b.value || post.image);
+    if (b.type === 'post') setMsg('Откроется экран: ' + (posts.find((p) => p.id === b.value)?.title || 'не выбран'));
+    else if (b.type === 'swap') setShown(b.value || post.image);
     else if (b.type === 'next') { const s = [...new Set([post.image, ...post.buttons.filter((x) => x.type === 'swap' && x.value).map((x) => x.value)])]; setShown(s[(s.indexOf(shown || post.image) + 1) % s.length]); }
     else if (b.type === 'copy') { navigator.clipboard?.writeText(b.value); setMsg('Текст скопирован'); }
     else window.open(b.type === 'url' ? b.value : `https://t.me/${b.value.replace(/^@/, '')}`, '_blank', 'noopener');
@@ -106,6 +107,7 @@ export default function App() {
               <input value={b.text} onChange={(e) => setBtn(b.id, { text: e.target.value })} placeholder="Название кнопки" />
               <select value={b.type} onChange={(e) => setBtn(b.id, { type: e.target.value as Btn['type'], value: '' })}>{Object.entries(types).map(([k, n]) => <option key={k} value={k}>{n}</option>)}</select>
               {b.type === 'swap' ? <div className="line">{b.value && <img className="thumb" src={'/uploads/' + b.value} alt="" />}{file(b.value ? 'Другая картинка' : 'Загрузить картинку', (n) => setBtn(b.id, { value: n }))}{!b.value && <small>Без картинки вернёт основную</small>}</div>
+                : b.type === 'post' ? <select value={b.value} onChange={(e) => setBtn(b.id, { value: e.target.value })}><option value="">Выбери сохранённый пост</option>{posts.filter((p) => p.id !== post.id).map((p) => <option key={p.id} value={p.id}>{p.title || 'Без названия'}</option>)}</select>
                 : b.type !== 'next' && <input value={b.value} onChange={(e) => setBtn(b.id, { value: e.target.value })} placeholder={b.type === 'url' ? 'https://…' : b.type === 'mention' ? '@username' : 'Что скопировать'} />}
               {post.article && <select value={b.style || ''} onChange={(e) => setBtn(b.id, { style: e.target.value as Btn['style'] })}><option value="">Обычный цвет</option><option value="primary">Синяя</option><option value="success">Зелёная</option><option value="danger">Красная</option></select>}
               <div className="line"><label>Ряд <input type="number" min={1} max={20} value={b.row} onChange={(e) => setBtn(b.id, { row: +e.target.value || 1 })} /></label>
