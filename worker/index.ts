@@ -297,6 +297,13 @@ async function handle(req: Request, env: Env, ctx: { waitUntil(p: Promise<unknow
     return json(results.map((r: any) => JSON.parse(r.draft)));
   }
   if (path === '/api/posts') return json(await save(env, await req.json()));
+  if (path === '/api/preview') {
+    const p = await save(env, await req.json());
+    if (!env.OWNER_ID) throw new Error('Добавь секрет OWNER_ID в Cloudflare');
+    validate({ ...p, channel: env.OWNER_ID });
+    await send(env, p, env.OWNER_ID);
+    return json(p);
+  }
   if (path === '/api/publish') return json(await publish(env, await save(env, await req.json())));
   if (path.startsWith('/api/posts/') && req.method === 'DELETE') {
     await env.DB.prepare('DELETE FROM posts WHERE id=?').bind(path.slice(11)).run();

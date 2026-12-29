@@ -94,5 +94,5 @@ export function article(p: Post) {
     .map((r) => ({ type: 'buttons', align: 'center', buttons: p.buttons.filter((b) => b.row === r).map((b) => button(p.id!, b)) }));
   const text = textBlocks(p.text, p.center);
   const gallery = p.gallery?.length ? [{ type: p.galleryType || 'collage', blocks: p.gallery.map(photo) }] : [];
-  return { blocks: [...(p.image ? [photo(p.image)] : []), ...(p.under ? [...rows, ...text] : [...text, ...rows]), ...gallery] };
+  return { blocks: [...(p.image ? [photo(p.image)] : []), ...gallery, ...(p.under ? [...rows, ...text] : [...text, ...rows])] };
 }

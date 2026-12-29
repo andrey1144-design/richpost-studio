@@ -12,3 +12,7 @@ test('все блоки разметки', () => {
 test('премиум-эмодзи', () => {
   assert.deepEqual(textBlocks('![x](tg://emoji?id=5)')[0].text, [{ type: 'custom_emoji', custom_emoji_id: '5', alternative_text: 'x' }]);
 });
+test('кнопки под галереей', () => {
+  const { blocks } = article({ id: 'p', title: '', channel: '', image: '', under: true, gallery: ['a.jpg'], text: 't', buttons: [{ id: '1', text: 'x', type: 'swap', value: '', row: 1 }] });
+  assert.deepEqual(blocks.map((b: any) => b.type), ['collage', 'buttons', 'paragraph']);
+});

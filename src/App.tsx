@@ -1,154 +1,190 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Btn, Post } from '../shared/types.ts';
-import { toHtml, plainLength } from '../shared/markdown.ts';
 import { article, plain } from '../shared/rich.ts';
+import { toHtml } from '../shared/markdown.ts';
+import { api, shrink } from './api.ts';
 import Preview from './Preview.tsx';
 import Emoji from './Emoji.tsx';
 
-const blank = (): Post => ({ title: 'Новый пост', text: '', image: '', channel: '', buttons: [] });
-const types = { url: 'Ссылка', mention: 'Пользователь', copy: 'Копировать текст', swap: 'Заменить картинку', next: 'Следующая картинка', post: 'Открыть другой экран' };
-const marks = [['Ж', '**', '**'], ['К', '*', '*'], ['Ч', '__', '__'], ['З', '~~', '~~'], ['Ссылка', '[', '](https://)'], ['Цитата', '> ', ''], ['Список', '- ', '']];
-const extra = [['Заголовок', '# ', ''], ['Спойлер', '||', '||'], ['Маркер', '==', '=='], ['Код', '`', '`'], ['Верхний', '^', '^'], ['Нижний', ',,', ',,'],
-  ['Номера', '1. ', ''], ['Чекбокс', '- [ ] ', ''], ['Свёрнутая цитата', '>> ', ''], ['По центру', '^^ ', ''], ['Подвал', ':: ', ''], ['Линия', '\n---\n', ''],
-  ['Раскрывашка', '\n+++ Заголовок\n', '\n+++\n'], ['Блок кода', '\n```\n', '\n```\n'], ['Таблица', '\n| A | B |\n|---|---|\n| 1 | 2 |\n', ''],
-  ['Формула', '\n$$', '$$\n'], ['Карта', '\nmap: 56.838, 60.597\n', ''], ['Видео', '\nvideo: https://', ''], ['Аудио', '\naudio: https://', ''], ['Якорь', '\n[[top]]\n', '']];
-
-async function api(path: string, init: RequestInit = {}) {
-  const r = await fetch('/api/' + path, { ...init, headers: { 'content-type': 'application/json', ...init.headers, 'x-key': localStorage.getItem('key') || '', 'x-init': (window as any).Telegram?.WebApp?.initData || '' } });
-  const data = await r.json().catch(() => ({ error: 'Сервер не отвечает' }));
-  if (!r.ok) throw new Error(data.error);
-  return data;
-}
-
-// Сжимаем перед загрузкой: строка в базе D1 ограничена по размеру
-async function shrink(file: File): Promise<Blob> {
-  const img = await createImageBitmap(file);
-  for (let side = 1280; side > 400; side *= 0.8) {
-    const k = Math.min(1, side / Math.max(img.width, img.height));
-    const c = Object.assign(document.createElement('canvas'), { width: Math.round(img.width * k), height: Math.round(img.height * k) });
-    const x = c.getContext('2d')!;
-    x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height);
-    x.drawImage(img, 0, 0, c.width, c.height);
-    const blob = await new Promise<Blob | null>((r) => c.toBlob(r, 'image/jpeg', 0.82));
-    if (blob && blob.size <= 1_500_000) return blob;
-  }
-  throw new Error('Не получилось сжать картинку');
-}
+const uid = () => Math.random().toString(36).slice(2, 10);
+const stored = (): string[] => { try { return JSON.parse(localStorage.getItem('channels') || '[]'); } catch { return []; } };
+const blank = (): Post => ({ id: uid(), title: '', text: '', image: '', channel: stored()[0] || '', buttons: [], article: true, under: true });
+const types = { swap: 'Заменить картинку', post: 'Открыть другой экран', next: 'Листать картинки', url: 'Ссылка', mention: 'Пользователь', copy: 'Копировать текст' };
+const marks = [['Ж', '**', '**'], ['К', '*', '*'], ['Ч', '__', '__'], ['З', '~~', '~~'], ['Ссылка', '[', '](https://)']];
+const blocks = [['Заголовок', '# ', ''], ['Цитата', '> ', ''], ['Свёрнутая цитата', '>> ', ''], ['По центру', '^^ ', ''], ['Список', '- ', ''], ['Номера', '1. ', ''], ['Чекбокс', '- [ ] ', ''],
+  ['Спойлер', '||', '||'], ['Маркер', '==', '=='], ['Код', '`', '`'], ['Блок кода', '\n```\n', '\n```\n'], ['Верхний индекс', '^', '^'], ['Нижний индекс', ',,', ',,'], ['Линия', '\n---\n', ''], ['Подвал', ':: ', ''],
+  ['Раскрывашка', '\n+++ Заголовок\n', '\n+++\n'], ['Таблица', '\n| A | B |\n|---|---|\n| 1 | 2 |\n', ''], ['Формула', '\n$$', '$$\n'], ['Карта', '\nmap: 56.838, 60.597\n', ''], ['Видео по ссылке', '\nvideo: https://', ''], ['Аудио по ссылке', '\naudio: https://', ''], ['Якорь', '\n[[top]]\n', '']];
 
 export default function App() {
-  const [tab, setTab] = useState<'edit' | 'posts' | 'bot'>('edit');
+  const [screen, setScreen] = useState<'list' | 'edit' | 'send' | 'settings'>('list');
+  const [tab, setTab] = useState<'text' | 'keys' | 'view'>('text');
   const [post, setPost] = useState<Post>(blank);
   const [posts, setPosts] = useState<Post[]>([]);
-  const [bot, setBot] = useState(''), [msg, setMsg] = useState(''), [shown, setShown] = useState(''), [busy, setBusy] = useState(false);
-  const area = useRef<HTMLTextAreaElement>(null);
-  const focused = useRef(''); // '' — текст поста, иначе id кнопки
-  const set = (patch: Partial<Post>) => setPost((p) => ({ ...p, ...patch }));
-  const setBtn = (id: string, patch: Partial<Btn>) => setPost((p) => ({ ...p, buttons: p.buttons.map((b) => (b.id === id ? { ...b, ...patch } : b)) }));
-  const run = async (fn: () => Promise<void>) => { setBusy(true); setMsg(''); try { await fn(); } catch (e: any) { setMsg(e.message); } finally { setBusy(false); } };
-  const load = () => run(async () => { setPosts(await api('posts')); setBot((await api('bot')).name); });
-  useEffect(() => { load(); }, []);
+  const [query, setQuery] = useState(''), [filter, setFilter] = useState<'all' | 'draft' | 'sent'>('all');
+  const [sheet, setSheet] = useState<'' | 'blocks' | 'emoji'>(''), [emojiFor, setEmojiFor] = useState('');
+  const [bot, setBot] = useState(''), [msg, setMsg] = useState(''), [shown, setShown] = useState(''), [busy, setBusy] = useState(false), [sure, setSure] = useState(false);
+  const [channels, setChannels] = useState(stored);
+  const area = useRef<HTMLTextAreaElement>(null), caret = useRef([0, 0]), dirty = useRef(false), queue = useRef<Promise<unknown>>(Promise.resolve());
 
-  const format = (a: string, b: string) => {
-    const el = area.current!, { selectionStart: s, selectionEnd: e } = el;
+  const change = (fn: (p: Post) => Post) => { dirty.current = true; setPost(fn); };
+  const set = (patch: Partial<Post>) => change((p) => ({ ...p, ...patch }));
+  const setBtn = (id: string, patch: Partial<Btn>) => change((p) => ({ ...p, buttons: p.buttons.map((b) => (b.id === id ? { ...b, ...patch } : b)) }));
+  const run = async (fn: () => Promise<unknown>) => { setBusy(true); setMsg(''); try { await fn(); } catch (e: any) { setMsg(e.message); } finally { setBusy(false); } };
+  const refresh = async () => setPosts(await api('posts'));
+  const load = () => run(async () => { await refresh(); setBot((await api('bot')).name); });
+  useEffect(() => { load(); }, []);
+  useEffect(() => { if (!msg) return; const t = setTimeout(() => setMsg(''), 6000); return () => clearTimeout(t); }, [msg]);
+
+  // Сохранения идут по очереди, чтобы старая версия не перезаписала новую
+  const save = (p: Post) => { const next = queue.current.catch(() => {}).then(() => api('posts', { method: 'POST', body: JSON.stringify(p) })); queue.current = next; return next; };
+  useEffect(() => {
+    if (!dirty.current) return;
+    const t = setTimeout(() => { dirty.current = false; save(post).catch((e) => { dirty.current = true; setMsg('Не сохранилось: ' + e.message); }); }, 1200);
+    return () => clearTimeout(t);
+  }, [post]);
+
+  const open = (p: Post) => { dirty.current = false; setPost(p); setShown(''); setSure(false); setTab('text'); setScreen('edit'); };
+  const home = () => run(async () => {
+    if (dirty.current) { await save(post); dirty.current = false; }
+    await refresh(); setScreen('list');
+  });
+
+  const insert = (a: string, b = '') => {
+    const [s, e] = caret.current;
     set({ text: post.text.slice(0, s) + a + post.text.slice(s, e) + b + post.text.slice(e) });
-    requestAnimationFrame(() => { el.focus(); el.setSelectionRange(s + a.length, e + a.length); });
+    caret.current = [s + a.length, e + a.length];
+    setSheet(''); setTab('text');
+    requestAnimationFrame(() => { area.current?.focus(); area.current?.setSelectionRange(...(caret.current as [number, number])); });
   };
   const pick = (code: string) => {
-    if (post.buttons.some((b) => b.id === focused.current)) setPost((p) => ({ ...p, buttons: p.buttons.map((b) => (b.id === focused.current ? { ...b, text: (b.text === 'Кнопка' ? '' : b.text) + code } : b)) }));
-    else {
-      const el = area.current!, s = el.selectionStart, e = el.selectionEnd;
-      set({ text: post.text.slice(0, s) + code + post.text.slice(e) });
-      requestAnimationFrame(() => el.setSelectionRange(s + code.length, s + code.length));
-    }
+    if (!emojiFor) return insert(code);
+    change((p) => ({ ...p, buttons: p.buttons.map((b) => (b.id === emojiFor ? { ...b, text: b.text + code } : b)) }));
+    setSheet('');
   };
-  const upload = (file: File | undefined, done: (name: string) => void) => file && run(async () => done((await api('upload', { method: 'POST', body: await shrink(file), headers: { 'content-type': 'image/jpeg' } })).name));
-  const send = (path: 'posts' | 'publish') => run(async () => {
-    const saved = await api(path, { method: 'POST', body: JSON.stringify(post) });
-    setPost(saved); setPosts(await api('posts'));
-    setMsg(path === 'publish' ? 'Опубликовано' : 'Сохранено');
-  });
-  const move = (i: number, d: number) => { const b = [...post.buttons]; [b[i], b[i + d]] = [b[i + d], b[i]]; set({ buttons: b }); };
-  const open = (p: Post) => { setPost(p); setShown(''); setMsg(''); setTab('edit'); };
-  const click = (b: Btn) => {
-    if (b.type === 'post') setMsg('Откроется экран: ' + (posts.find((p) => p.id === b.value)?.title || 'не выбран'));
-    else if (b.type === 'swap') setShown(b.value || post.image);
-    else if (b.type === 'next') { const s = [...new Set([post.image, ...post.buttons.filter((x) => x.type === 'swap' && x.value).map((x) => x.value)])]; setShown(s[(s.indexOf(shown || post.image) + 1) % s.length]); }
-    else if (b.type === 'copy') { navigator.clipboard?.writeText(b.value); setMsg('Текст скопирован'); }
-    else window.open(b.type === 'url' ? b.value : `https://t.me/${b.value.replace(/^@/, '')}`, '_blank', 'noopener');
-  };
+  const upload = (f: File | undefined, done: (name: string) => void) => f && run(async () => done((await api('upload', { method: 'POST', body: await shrink(f), headers: { 'content-type': 'image/jpeg' } })).name));
   const file = (label: string, done: (n: string) => void) => (
-    <label className="file">{label}<input type="file" accept="image/jpeg,image/png,image/webp" onChange={(e) => { upload(e.target.files?.[0], done); e.target.value = ''; }} /></label>
+    <label className="file">{label}<input type="file" accept="image/*" onChange={(e) => { upload(e.target.files?.[0], done); e.target.value = ''; }} /></label>
   );
-  const rows = [...new Set(post.buttons.map((b) => b.row))].sort((a, b) => a - b);
+  const publish = (path: 'publish' | 'preview') => run(async () => {
+    await queue.current.catch(() => {});
+    const result = await api(path, { method: 'POST', body: JSON.stringify(post) });
+    dirty.current = false;
+    if (path === 'publish') {
+      setPost(result);
+      const next = [post.channel.trim(), ...channels.filter((c) => c !== post.channel.trim())];
+      setChannels(next); localStorage.setItem('channels', JSON.stringify(next));
+    }
+    await refresh();
+    setMsg(path === 'publish' ? 'Готово, пост в канале' : 'Отправил тебе в чат с ботом');
+  });
 
-  const keys = rows.map((r) => <div className="kb" key={r}>{post.buttons.filter((b) => b.row === r).map((b) => <button key={b.id} className={post.article ? b.style : ''} onClick={() => click(b)}>{plain(b.text)}</button>)}</div>);
+  const rows = [...new Set(post.buttons.map((b) => b.row))].sort((a, b) => a - b);
+  const click = (b: Btn) => {
+    if (b.type === 'swap') setShown(b.value || post.image);
+    else if (b.type === 'next') { const all = [...new Set([post.image, ...post.buttons.filter((x) => x.type === 'swap' && x.value).map((x) => x.value)])]; setShown(all[(all.indexOf(shown || post.image) + 1) % all.length]); }
+    else if (b.type === 'post') { const t = posts.find((p) => p.id === b.value); setMsg(t ? 'Откроется экран «' + (t.title || 'Без названия') + '»' : 'Экран не выбран'); }
+    else setMsg(b.value ? types[b.type] + ': ' + b.value : 'Значение не заполнено');
+  };
+  const keys = rows.map((r) => <div className="kb" key={r}>{post.buttons.filter((b) => b.row === r).map((b) => <button key={b.id} className={post.article ? b.style : ''} onClick={() => click(b)}>{plain(b.text) || '…'}</button>)}</div>);
+  const list = posts.filter((p) => (filter === 'all' || !!p.messageId === (filter === 'sent')) && (p.title + p.text).toLowerCase().includes(query.toLowerCase()));
+  const top = (title: string, back: () => void, right?: React.ReactNode) => <header><button className="icon" aria-label="Назад" onClick={back}>‹</button><div className="grow">{title}</div>{right}</header>;
 
   return (
-    <div className="app">
-      <nav>
-        <strong>RichPost</strong>
-        {([['edit', 'Редактор'], ['posts', 'Посты'], ['bot', 'Бот']] as const).map(([k, n]) => <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{n}</button>)}
-      </nav>
-      <main>
-        {msg && <p className="msg" role="status">{msg}</p>}
-        {tab === 'bot' && <section>
-          <h2>Подключение</h2>
-          <p>{bot ? `Бот @${bot}` : 'Нет связи с ботом'}. Токен хранится в секретах Cloudflare. Добавь бота админом канала с правами публиковать и изменять сообщения.</p>
-          <input type="password" placeholder="Ключ ADMIN_KEY (для входа из браузера)" defaultValue={localStorage.getItem('key') || ''} onChange={(e) => localStorage.setItem('key', e.target.value)} />
-          <button onClick={load}>Войти</button>
-          <button className="primary" disabled={busy} onClick={() => run(async () => { setBot((await api('bot', { method: 'POST' })).name); setMsg('Бот подключён'); })}>Подключить бота к сайту</button>
-        </section>}
-        {tab === 'posts' && <section>
-          <h2>Посты</h2>
-          <button className="primary" onClick={() => open(blank())}>Создать пост</button>
-          {posts.map((p) => <div className="line" key={p.id}>
-            <button className="grow" onClick={() => open(p)}>{p.title || 'Без названия'} {p.messageId ? '(опубликован)' : '(черновик)'}</button>
-            <button onClick={() => window.confirm('Удалить из приложения? В канале пост останется, но кнопки замены перестанут работать.') && run(async () => { await api('posts/' + p.id, { method: 'DELETE' }); setPosts(await api('posts')); if (p.id === post.id) setPost(blank()); })}>Удалить</button>
-          </div>)}
-        </section>}
-        {tab === 'edit' && <div className="edit">
-          <section>
-            <input value={post.title} onChange={(e) => set({ title: e.target.value })} placeholder="Название для себя" />
-            <input value={post.channel} onChange={(e) => set({ channel: e.target.value })} placeholder="Канал: @mychannel или -100…" />
-            <select value={post.article ? '1' : ''} disabled={!!post.messageId} onChange={(e) => set({ article: !!e.target.value, under: !!e.target.value })}><option value="">Обычный пост</option><option value="1">Статья (кнопки внутри сообщения)</option></select>
-            {post.article && <div className="line"><label><input type="checkbox" checked={!!post.under} onChange={(e) => set({ under: e.target.checked })} /> Кнопки под картинкой</label>
-              <label><input type="checkbox" checked={!!post.center} onChange={(e) => set({ center: e.target.checked })} /> Текст по центру</label></div>}
-            <div className="tools">{(post.article ? [...marks, ...extra] : marks).map(([n, a, b]) => <button key={n} onClick={() => format(a, b)}>{n}</button>)}</div>
-            <textarea onFocus={() => (focused.current = '')} ref={area} rows={9} value={post.text} onChange={(e) => set({ text: e.target.value })} placeholder="Текст публикации" />
-            <small>{plainLength(post.text)} / {post.article ? 32768 : post.image ? 1024 : 4096}</small>
-            <div className="line">{file(post.image ? 'Заменить основную картинку' : 'Добавить картинку', (n) => { set({ image: n }); setShown(''); })}
-              {post.image && <button onClick={() => { set({ image: '' }); setShown(''); }}>Убрать</button>}</div>
-            {post.article && <div className="line">{file('Фото в галерею', (n) => setPost((p) => ({ ...p, gallery: [...(p.gallery || []), n] })))}
-              {!!post.gallery?.length && <><select value={post.galleryType || 'collage'} onChange={(e) => set({ galleryType: e.target.value as Post['galleryType'] })}><option value="collage">Коллаж</option><option value="slideshow">Слайдшоу</option></select>
-                <button onClick={() => set({ gallery: [] })}>Убрать галерею ({post.gallery.length})</button></>}</div>}
-            <Emoji api={api} onPick={pick} />
-            <h2>Кнопки</h2>
-            {post.buttons.map((b, i) => <div className="card" key={b.id}>
-              <input value={b.text} onChange={(e) => setBtn(b.id, { text: e.target.value })} placeholder="Название кнопки" onFocus={() => (focused.current = b.id)} />
+    <div className="screen">
+      {msg && <button className="toast" role="status" onClick={() => setMsg('')}>{msg}</button>}
+
+      {screen === 'list' && <div className="body">
+        <div className="line"><h1 className="grow">Мои посты</h1><button className="icon" aria-label="Настройки" onClick={() => setScreen('settings')}>⚙</button></div>
+        <button className="new" onClick={() => open(blank())}><b>＋</b>Новый пост</button>
+        <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Поиск" />
+        <div className="seg">{([['all', 'Все'], ['draft', 'Черновики'], ['sent', 'В канале']] as const).map(([k, n]) => <button key={k} className={filter === k ? 'on' : ''} onClick={() => setFilter(k)}>{n}</button>)}</div>
+        {list.map((p) => <button className="item" key={p.id} onClick={() => open(p)}><b>{p.title || 'Без названия'}</b><span>{p.text.slice(0, 60) || (p.image ? 'Фото' : 'Пусто')}</span><small>{p.messageId ? '● В канале' : '○ Черновик'}</small></button>)}
+        {!list.length && <p>{busy ? 'Загружаю…' : 'Здесь пока пусто.'}</p>}
+      </div>}
+
+      {screen === 'edit' && <>
+        {top('', home, <button className="primary" disabled={busy} onClick={() => setScreen('send')}>Далее</button>)}
+        <div className="body">
+          <input className="title" value={post.title} onChange={(e) => set({ title: e.target.value })} placeholder="Название (видно только тебе)" />
+          <div className="seg">{([['text', 'Текст'], ['keys', `Кнопки (${post.buttons.length})`], ['view', 'Вид']] as const).map(([k, n]) => <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{n}</button>)}</div>
+
+          {tab === 'text' && <>
+            <div className="line">
+              {post.image && <img className="thumb" src={'/uploads/' + post.image} alt="Основная картинка" />}
+              {file(post.image ? 'Заменить фото' : '＋ Фото', (n) => { set({ image: n }); setShown(''); })}
+              {post.image && <button onClick={() => { set({ image: '' }); setShown(''); }}>Убрать</button>}
+              {post.article && file('＋ В галерею', (n) => change((p) => ({ ...p, gallery: [...(p.gallery || []), n] })))}
+            </div>
+            {!!post.gallery?.length && post.article && <div className="line">
+              <select value={post.galleryType || 'collage'} onChange={(e) => set({ galleryType: e.target.value as Post['galleryType'] })}><option value="collage">Коллаж</option><option value="slideshow">Слайдшоу</option></select>
+              <button onClick={() => set({ gallery: [] })}>Убрать галерею ({post.gallery.length})</button></div>}
+            <textarea ref={area} value={post.text} onChange={(e) => set({ text: e.target.value })} onSelect={(e) => (caret.current = [e.currentTarget.selectionStart, e.currentTarget.selectionEnd])} placeholder="Начни писать…" />
+          </>}
+
+          {tab === 'keys' && <>
+            {post.buttons.map((b) => <div className="card" key={b.id}>
+              <div className="line"><input className="grow" value={b.text} onChange={(e) => setBtn(b.id, { text: e.target.value })} placeholder="Название кнопки" />
+                <button className="icon" aria-label="Эмодзи" onClick={() => { setEmojiFor(b.id); setSheet('emoji'); }}>☺</button></div>
               <select value={b.type} onChange={(e) => setBtn(b.id, { type: e.target.value as Btn['type'], value: '' })}>{Object.entries(types).map(([k, n]) => <option key={k} value={k}>{n}</option>)}</select>
-              {b.type === 'swap' ? <div className="line">{b.value && <img className="thumb" src={'/uploads/' + b.value} alt="" />}{file(b.value ? 'Другая картинка' : 'Загрузить картинку', (n) => setBtn(b.id, { value: n }))}{!b.value && <small>Без картинки вернёт основную</small>}</div>
-                : b.type === 'post' ? <select value={b.value} onChange={(e) => setBtn(b.id, { value: e.target.value })}><option value="">Выбери сохранённый пост</option>{posts.filter((p) => p.id !== post.id).map((p) => <option key={p.id} value={p.id}>{p.title || 'Без названия'}</option>)}</select>
-                : b.type !== 'next' && <input value={b.value} onChange={(e) => setBtn(b.id, { value: e.target.value })} placeholder={b.type === 'url' ? 'https://…' : b.type === 'mention' ? '@username' : 'Что скопировать'} />}
-              {post.article && <select value={b.style || ''} onChange={(e) => setBtn(b.id, { style: e.target.value as Btn['style'] })}><option value="">Обычный цвет</option><option value="primary">Синяя</option><option value="success">Зелёная</option><option value="danger">Красная</option></select>}
-              <div className="line"><label>Ряд <input type="number" min={1} max={20} value={b.row} onChange={(e) => setBtn(b.id, { row: +e.target.value || 1 })} /></label>
-                <button disabled={!i} onClick={() => move(i, -1)}>Выше</button><button disabled={i === post.buttons.length - 1} onClick={() => move(i, 1)}>Ниже</button>
+              {b.type === 'swap' && <div className="line">{b.value && <img className="thumb" src={'/uploads/' + b.value} alt="" />}{file(b.value ? 'Другая картинка' : 'Загрузить картинку', (n) => setBtn(b.id, { value: n }))}{!b.value && <small>Без картинки вернёт основную</small>}</div>}
+              {b.type === 'post' && <select value={b.value} onChange={(e) => setBtn(b.id, { value: e.target.value })}><option value="">Выбери экран</option>{posts.filter((p) => p.id !== post.id).map((p) => <option key={p.id} value={p.id}>{p.title || 'Без названия'}</option>)}</select>}
+              {(b.type === 'url' || b.type === 'mention' || b.type === 'copy') && <input value={b.value} onChange={(e) => setBtn(b.id, { value: e.target.value })} placeholder={b.type === 'url' ? 'https://…' : b.type === 'mention' ? '@username' : 'Что скопировать'} />}
+              {post.article && <div className="line colors">{([['', 'Обычная'], ['primary', 'Синяя'], ['success', 'Зелёная'], ['danger', 'Красная']] as const).map(([k, n]) => <button key={k} className={`dot ${k} ${(b.style || '') === k ? 'sel' : ''}`} aria-label={n} title={n} onClick={() => setBtn(b.id, { style: k })} />)}</div>}
+              <div className="line"><label>Ряд <input type="number" min={1} max={20} value={b.row} onChange={(e) => setBtn(b.id, { row: +e.target.value || 1 })} /></label><span className="grow" />
                 <button onClick={() => set({ buttons: post.buttons.filter((x) => x.id !== b.id) })}>Удалить</button></div>
             </div>)}
-            <button onClick={() => set({ buttons: [...post.buttons, { id: Math.random().toString(36).slice(2, 8), text: 'Кнопка', type: 'url', value: '', row: (rows.at(-1) || 0) + 1 }] })}>Добавить кнопку</button>
-          </section>
-          <aside>
-            <div className={post.article && post.center ? 'bubble center' : 'bubble'}>
+            <button className="primary" onClick={() => set({ buttons: [...post.buttons, { id: uid(), text: '', type: 'swap', value: '', row: (rows.at(-1) || 0) + 1 }] })}>＋ Кнопка</button>
+            {!!post.buttons.length && <small>Кнопки с одним номером ряда встают рядом.</small>}
+          </>}
+
+          {tab === 'view' && <>
+            <select value={post.article ? '1' : ''} disabled={!!post.messageId} onChange={(e) => set({ article: !!e.target.value })}><option value="1">Статья (кнопки внутри)</option><option value="">Обычный пост</option></select>
+            {post.article && <div className="line"><label><input type="checkbox" checked={!!post.under} onChange={(e) => set({ under: e.target.checked })} /> Кнопки под картинкой</label><label><input type="checkbox" checked={!!post.center} onChange={(e) => set({ center: e.target.checked })} /> Текст по центру</label></div>}
+            <div className="bubble">
               {post.article ? <Preview blocks={article({ ...post, image: shown || post.image }).blocks} row={(n) => keys[n]} /> : <>
                 {post.image && <img src={'/uploads/' + (shown || post.image)} alt="Картинка поста" />}
-                <div className="text" onClick={(e) => e.preventDefault()} dangerouslySetInnerHTML={{ __html: toHtml(post.text) || '<i>Текст появится здесь</i>' }} />
+                <div className="text" onClick={(e) => e.preventDefault()} dangerouslySetInnerHTML={{ __html: toHtml(post.text) }} />
               </>}
             </div>
             {!post.article && keys}
-            <div className="line"><button className="grow" disabled={busy} onClick={() => send('posts')}>Сохранить</button>
-              <button className="grow primary" disabled={busy} onClick={() => send('publish')}>{post.messageId ? 'Обновить в канале' : 'Опубликовать'}</button></div>
-          </aside>
-        </div>}
-      </main>
+          </>}
+        </div>
+        {tab === 'text' && <footer onPointerDown={(e) => e.preventDefault()}>
+          {post.article && <button className="primary" onClick={() => setSheet('blocks')}>＋ Блок</button>}
+          <button onClick={() => { setEmojiFor(''); setSheet('emoji'); }}>☺</button>
+          {marks.map(([n, a, b]) => <button key={n} onClick={() => insert(a, b)}>{n}</button>)}
+        </footer>}
+      </>}
+
+      {screen === 'send' && <>
+        {top('Публикация', () => setScreen('edit'))}
+        <div className="body">
+          <div className="card"><h2>1. Канал</h2>
+            <input value={post.channel} disabled={!!post.messageId} onChange={(e) => set({ channel: e.target.value })} placeholder="@mychannel" />
+            {!post.messageId && !!channels.length && <div className="line">{channels.map((c) => <button key={c} className={post.channel === c ? 'on' : ''} onClick={() => set({ channel: c })}>{c}</button>)}</div>}
+          </div>
+          <div className="card"><h2>2. Проверка</h2><button disabled={busy} onClick={() => publish('preview')}>Прислать мне в чат с ботом</button></div>
+          <div className="card"><h2>3. Публикация</h2><button className="primary" disabled={busy} onClick={() => publish('publish')}>{busy ? 'Подожди…' : post.messageId ? 'Обновить в канале' : 'Опубликовать'}</button></div>
+          <button disabled={busy} onClick={() => run(async () => { const copy = { ...post, id: uid(), messageId: undefined, title: (post.title || 'Без названия') + ' (копия)' }; await save(copy); await refresh(); open(copy); })}>Создать копию</button>
+          <button disabled={busy} className={sure ? 'danger' : ''} onClick={() => sure ? run(async () => { dirty.current = false; await queue.current.catch(() => {}); await api('posts/' + post.id, { method: 'DELETE' }); await refresh(); setScreen('list'); }) : setSure(true)}>{sure ? 'Точно удалить? Кнопки в канале перестанут работать' : 'Удалить пост'}</button>
+        </div>
+      </>}
+
+      {screen === 'settings' && <>
+        {top('Настройки', () => setScreen('list'))}
+        <div className="body">
+          <div className="card"><h2>Бот</h2><p>{bot ? `@${bot}` : 'Нет связи с ботом'}</p>
+            <button className="primary" disabled={busy} onClick={() => run(async () => { setBot((await api('bot', { method: 'POST' })).name); setMsg('Бот подключён'); })}>Подключить бота к сайту</button>
+            <input type="password" placeholder="ADMIN_KEY (только для браузера)" defaultValue={localStorage.getItem('key') || ''} onChange={(e) => localStorage.setItem('key', e.target.value)} />
+            <button onClick={load}>Войти</button></div>
+          {!!channels.length && <div className="card"><h2>Каналы</h2>{channels.map((c) => <div className="line" key={c}><span className="grow">{c}</span><button onClick={() => { const next = channels.filter((x) => x !== c); setChannels(next); localStorage.setItem('channels', JSON.stringify(next)); }}>Убрать</button></div>)}</div>}
+        </div>
+      </>}
+
+      {sheet && <div className="shade" onClick={() => setSheet('')}><div className="sheet" onClick={(e) => e.stopPropagation()}>
+        <div className="line"><b className="grow">{sheet === 'blocks' ? 'Добавить' : 'Эмодзи'}</b><button className="icon" aria-label="Закрыть" onClick={() => setSheet('')}>✕</button></div>
+        {sheet === 'blocks' ? <div className="grid">{blocks.map(([n, a, b]) => <button key={n} onClick={() => insert(a, b)}>{n}</button>)}</div> : <Emoji api={api} onPick={pick} />}
+      </div></div>}
     </div>
   );
 }

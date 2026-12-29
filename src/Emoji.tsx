@@ -8,7 +8,7 @@ export default function Emoji({ api, onPick }: { api: (path: string, init?: Requ
   const packs = [...new Set(items.map((x) => x.pack))];
   const current = packs.includes(pack) ? pack : packs[0];
   return (
-    <details className="card">
+    <details className="card" open>
       <summary>Премиум-эмодзи</summary>
       <div className="line">
         <input className="grow" value={link} onChange={(e) => setLink(e.target.value)} placeholder="https://t.me/addemoji/…" />
@@ -24,7 +24,7 @@ export default function Emoji({ api, onPick }: { api: (path: string, init?: Requ
           {x.thumb ? <img src={'/uploads/tg-' + x.thumb} alt={x.alt} loading="lazy" /> : x.alt}
         </button>
       ))}</div>
-      <small>Эмодзи встаёт в поле, где ты печатал последним: текст поста или название кнопки.</small>
+      <small>Нажми на эмодзи, чтобы вставить.</small>
     </details>
   );
 }
