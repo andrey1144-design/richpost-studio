@@ -11,7 +11,10 @@ async function tg(env: Env, method: string, body: Record<string, unknown>, image
   if (!env.BOT_TOKEN) throw new Error('Добавь BOT_TOKEN в секреты Cloudflare');
   const form = new FormData();
   for (const [k, v] of Object.entries(body)) if (v !== undefined) form.set(k, typeof v === 'object' ? JSON.stringify(v) : String(v));
-  if (image) {
+  // Уже загруженную картинку берём по file_id, без повторной отправки файла
+  const cached = image ? await env.DB.prepare('SELECT file_id FROM files WHERE name=?').bind(image).first() : null;
+  if (cached) for (const [k, v] of [...form.entries()]) form.set(k, String(v).replace('attach://file', cached.file_id));
+  else if (image) {
     const row = await env.DB.prepare('SELECT type, data FROM images WHERE name=?').bind(image).first();
     if (!row) throw new Error('Картинка не найдена, загрузи заново');
     form.set('file', new Blob([new Uint8Array(row.data)], { type: row.type }), image);
@@ -25,6 +28,8 @@ async function tg(env: Env, method: string, body: Record<string, unknown>, image
     throw new Error(`Диагностика v3: ${method}, код ${res.status}, ответ «${raw.slice(0, 120)}», длина токена ${t.length}, формат ${shape}`);
   }
   if (!r.ok) throw new Error(r.description);
+  const sizes = r.result?.photo || r.result?.rich_message?.blocks?.find((x: any) => x.type === 'photo')?.photo;
+  if (image && !cached && sizes?.length) await env.DB.prepare('INSERT OR REPLACE INTO files VALUES(?,?)').bind(image, sizes.at(-1).file_id).run();
   return r.result;
 }
 
@@ -94,6 +99,15 @@ async function publish(env: Env, p: Post) {
       : await tg(env, 'sendMessage', { ...base, text: toHtml(p.text) });
     messageId = m.message_id;
   }
+  // Заранее загружаем картинки для кнопок, чтобы и первое нажатие было быстрым
+  for (const b of p.buttons) {
+    if (b.type !== 'swap' || !b.value || !env.OWNER_ID) continue;
+    try {
+      if (await env.DB.prepare('SELECT 1 FROM files WHERE name=?').bind(b.value).first()) continue;
+      const m = await tg(env, 'sendPhoto', { chat_id: env.OWNER_ID, photo: 'attach://file', disable_notification: true }, b.value);
+      await tg(env, 'deleteMessage', { chat_id: env.OWNER_ID, message_id: m.message_id });
+    } catch (e: any) { console.error('Предзагрузка:', e.message); }
+  }
   const saved = { ...p, messageId };
   await env.DB.prepare('UPDATE posts SET draft=?, live=? WHERE id=?').bind(JSON.stringify(saved), JSON.stringify({ ...saved, current: p.image }), p.id).run();
   return saved;
@@ -109,13 +123,13 @@ async function onCallback(env: Env, q: any) {
   try {
     const states: string[] = [...new Set<string>([p.image, ...p.buttons.filter((x: Btn) => x.type === 'swap' && x.value).map((x: Btn) => x.value)])];
     const next = b.type === 'next' ? states[(states.indexOf(p.current) + 1) % states.length] : b.value || p.image;
+    await answer(next !== p.current ? 'Меняю…' : undefined);
     if (next !== p.current) {
       await update(env, p, q.message.chat.id, q.message.message_id, next);
       p.current = next;
       await env.DB.prepare('UPDATE posts SET live=? WHERE id=?').bind(JSON.stringify(p), id).run();
     }
-    await answer();
-  } catch (e: any) { console.error(e.message); await answer('Не получилось заменить картинку'); }
+  } catch (e: any) { console.error('Замена картинки:', e.message); }
 }
 
 function allowed(env: Env, req: Request) {
@@ -135,6 +149,7 @@ async function init(env: Env) {
   await env.DB.batch([
     env.DB.prepare('CREATE TABLE IF NOT EXISTS posts(id TEXT PRIMARY KEY, draft TEXT, live TEXT)'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS images(name TEXT PRIMARY KEY, type TEXT, data BLOB)'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS files(name TEXT PRIMARY KEY, file_id TEXT)'),
   ]);
   ready = true;
 }
