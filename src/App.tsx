@@ -64,6 +64,8 @@ export default function App() {
   );
   const rows = [...new Set(post.buttons.map((b) => b.row))].sort((a, b) => a - b);
 
+  const keys = rows.map((r) => <div className="kb" key={r}>{post.buttons.filter((b) => b.row === r).map((b) => <button key={b.id} className={post.article ? b.style : ''} onClick={() => click(b)}>{b.text}</button>)}</div>);
+
   return (
     <div className="app">
       <nav>
@@ -91,9 +93,12 @@ export default function App() {
           <section>
             <input value={post.title} onChange={(e) => set({ title: e.target.value })} placeholder="Название для себя" />
             <input value={post.channel} onChange={(e) => set({ channel: e.target.value })} placeholder="Канал: @mychannel или -100…" />
+            <select value={post.article ? '1' : ''} disabled={!!post.messageId} onChange={(e) => set({ article: !!e.target.value, under: !!e.target.value })}><option value="">Обычный пост</option><option value="1">Статья (кнопки внутри сообщения)</option></select>
+            {post.article && <div className="line"><label><input type="checkbox" checked={!!post.under} onChange={(e) => set({ under: e.target.checked })} /> Кнопки под картинкой</label>
+              <label><input type="checkbox" checked={!!post.center} onChange={(e) => set({ center: e.target.checked })} /> Текст по центру</label></div>}
             <div className="tools">{marks.map(([n, a, b]) => <button key={n} onClick={() => format(a, b)}>{n}</button>)}</div>
             <textarea ref={area} rows={9} value={post.text} onChange={(e) => set({ text: e.target.value })} placeholder="Текст публикации" />
-            <small>{plainLength(post.text)} / {post.image ? 1024 : 4096}</small>
+            <small>{plainLength(post.text)} / {post.article ? 32768 : post.image ? 1024 : 4096}</small>
             <div className="line">{file(post.image ? 'Заменить основную картинку' : 'Добавить картинку', (n) => { set({ image: n }); setShown(''); })}
               {post.image && <button onClick={() => { set({ image: '' }); setShown(''); }}>Убрать</button>}</div>
             <h2>Кнопки</h2>
@@ -102,6 +107,7 @@ export default function App() {
               <select value={b.type} onChange={(e) => setBtn(b.id, { type: e.target.value as Btn['type'], value: '' })}>{Object.entries(types).map(([k, n]) => <option key={k} value={k}>{n}</option>)}</select>
               {b.type === 'swap' ? <div className="line">{b.value && <img className="thumb" src={'/uploads/' + b.value} alt="" />}{file(b.value ? 'Другая картинка' : 'Загрузить картинку', (n) => setBtn(b.id, { value: n }))}{!b.value && <small>Без картинки вернёт основную</small>}</div>
                 : b.type !== 'next' && <input value={b.value} onChange={(e) => setBtn(b.id, { value: e.target.value })} placeholder={b.type === 'url' ? 'https://…' : b.type === 'mention' ? '@username' : 'Что скопировать'} />}
+              {post.article && <select value={b.style || ''} onChange={(e) => setBtn(b.id, { style: e.target.value as Btn['style'] })}><option value="">Обычный цвет</option><option value="primary">Синяя</option><option value="success">Зелёная</option><option value="danger">Красная</option></select>}
               <div className="line"><label>Ряд <input type="number" min={1} max={20} value={b.row} onChange={(e) => setBtn(b.id, { row: +e.target.value || 1 })} /></label>
                 <button disabled={!i} onClick={() => move(i, -1)}>Выше</button><button disabled={i === post.buttons.length - 1} onClick={() => move(i, 1)}>Ниже</button>
                 <button onClick={() => set({ buttons: post.buttons.filter((x) => x.id !== b.id) })}>Удалить</button></div>
@@ -111,9 +117,11 @@ export default function App() {
           <aside>
             <div className="bubble">
               {post.image && <img src={'/uploads/' + (shown || post.image)} alt="Картинка поста" />}
-              <div className="text" onClick={(e) => e.preventDefault()} dangerouslySetInnerHTML={{ __html: toHtml(post.text) || '<i>Текст появится здесь</i>' }} />
+              {post.article && post.under && keys}
+              <div className={post.article && post.center ? 'text center' : 'text'} onClick={(e) => e.preventDefault()} dangerouslySetInnerHTML={{ __html: toHtml(post.text) || '<i>Текст появится здесь</i>' }} />
+              {post.article && !post.under && keys}
             </div>
-            {rows.map((r) => <div className="kb" key={r}>{post.buttons.filter((b) => b.row === r).map((b) => <button key={b.id} onClick={() => click(b)}>{b.text}</button>)}</div>)}
+            {!post.article && keys}
             <div className="line"><button className="grow" disabled={busy} onClick={() => send('posts')}>Сохранить</button>
               <button className="grow primary" disabled={busy} onClick={() => send('publish')}>{post.messageId ? 'Обновить в канале' : 'Опубликовать'}</button></div>
           </aside>

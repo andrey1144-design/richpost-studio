@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto';
 import type { Btn, Post } from '../shared/types.ts';
 import { toHtml, plainLength } from '../shared/markdown.ts';
+import { article } from '../shared/rich.ts';
 
 type Env = { DB: any; ASSETS: { fetch(r: Request): Promise<Response> }; BOT_TOKEN?: string; OWNER_ID?: string; ADMIN_KEY?: string };
 const hmac = (key: string | Buffer, data: string) => createHmac('sha256', key).update(data).digest();
@@ -40,7 +41,8 @@ function keyboard(id: string, buttons: Btn[]) {
 }
 
 function validate(p: Post) {
-  const max = p.image ? 1024 : 4096;
+  const max = p.article ? 32768 : p.image ? 1024 : 4096;
+  if (p.article && [...new Set(p.buttons.map((b) => b.row))].some((r) => p.buttons.filter((b) => b.row === r).length > 8)) throw new Error('В статье максимум 8 кнопок в ряду');
   if (!p.channel.trim()) throw new Error('Укажи канал');
   if (!p.image && !p.text.trim()) throw new Error('Пост пустой');
   if (plainLength(p.text) > max) throw new Error(`Текст длиннее ${max} символов`);
@@ -63,6 +65,15 @@ async function save(env: Env, p: Post) {
   return p;
 }
 
+// Изменить уже отправленное сообщение: статья или обычный пост
+function update(env: Env, p: Post, chat_id: string | number, message_id: number, image: string) {
+  const at = { chat_id, message_id };
+  if (p.article) return tg(env, 'editMessageText', { ...at, rich_message: article(p) }, image || undefined);
+  const base = { ...at, reply_markup: keyboard(p.id!, p.buttons) };
+  if (image) return tg(env, 'editMessageMedia', { ...base, media: media(p) }, image);
+  return tg(env, 'editMessageText', { ...base, text: toHtml(p.text), parse_mode: 'HTML' });
+}
+
 async function publish(env: Env, p: Post) {
   validate(p);
   const row = await env.DB.prepare('SELECT live FROM posts WHERE id=?').bind(p.id).first();
@@ -72,11 +83,11 @@ async function publish(env: Env, p: Post) {
   if (old) {
     if (old.channel !== p.channel) throw new Error('У опубликованного поста нельзя сменить канал');
     if (!!old.image !== !!p.image) throw new Error('Нельзя превратить текстовый пост в пост с картинкой и наоборот');
-    const base = { chat_id: p.channel, message_id: messageId, reply_markup };
-    try {
-      if (p.image) await tg(env, 'editMessageMedia', { ...base, media: media(p) }, p.image);
-      else await tg(env, 'editMessageText', { ...base, text: toHtml(p.text), parse_mode: 'HTML' });
-    } catch (e: any) { if (!e.message.includes('not modified')) throw e; }
+    if (!!old.article !== !!p.article) throw new Error('Нельзя превратить обычный пост в статью и наоборот');
+    try { await update(env, p, p.channel, messageId!, p.image); }
+    catch (e: any) { if (!e.message.includes('not modified')) throw e; }
+  } else if (p.article) {
+    messageId = (await tg(env, 'sendRichMessage', { chat_id: p.channel, rich_message: article(p) }, p.image || undefined)).message_id;
   } else {
     const base = { chat_id: p.channel, parse_mode: 'HTML', reply_markup };
     const m = p.image ? await tg(env, 'sendPhoto', { ...base, caption: toHtml(p.text), photo: 'attach://file' }, p.image)
@@ -99,7 +110,7 @@ async function onCallback(env: Env, q: any) {
     const states: string[] = [...new Set<string>([p.image, ...p.buttons.filter((x: Btn) => x.type === 'swap' && x.value).map((x: Btn) => x.value)])];
     const next = b.type === 'next' ? states[(states.indexOf(p.current) + 1) % states.length] : b.value || p.image;
     if (next !== p.current) {
-      await tg(env, 'editMessageMedia', { chat_id: q.message.chat.id, message_id: q.message.message_id, media: media(p), reply_markup: keyboard(id, p.buttons) }, next);
+      await update(env, p, q.message.chat.id, q.message.message_id, next);
       p.current = next;
       await env.DB.prepare('UPDATE posts SET live=? WHERE id=?').bind(JSON.stringify(p), id).run();
     }
