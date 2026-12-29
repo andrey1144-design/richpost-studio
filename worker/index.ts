@@ -91,6 +91,30 @@ async function screen(env: Env, id: string): Promise<Post | null> {
   return row ? JSON.parse(row.j) : null;
 }
 
+// Заранее отдаём Telegram картинки всех экранов цепочки, чтобы при нажатии не грузить файл
+async function preload(env: Env, root: Post) {
+  if (!env.OWNER_ID) return;
+  const queue = [root], seen = new Set([root.id]), pictures = new Set<string>();
+  for (const p of queue) {
+    if (p !== root && p.image) pictures.add(p.image);
+    for (const b of p.buttons) {
+      if (b.type === 'swap' && b.value) pictures.add(b.value);
+      if (b.type === 'post' && !seen.has(b.value)) {
+        seen.add(b.value);
+        const next = await screen(env, b.value);
+        if (next) queue.push(next);
+      }
+    }
+  }
+  for (const picture of pictures) {
+    try {
+      if (await env.DB.prepare('SELECT 1 FROM files WHERE name=?').bind(picture).first()) continue;
+      const m = await tg(env, 'sendPhoto', { chat_id: env.OWNER_ID, photo: 'attach://file', disable_notification: true }, picture);
+      await tg(env, 'deleteMessage', { chat_id: env.OWNER_ID, message_id: m.message_id });
+    } catch (e: any) { console.error('Предзагрузка:', e.message); }
+  }
+}
+
 async function publish(env: Env, p: Post) {
   validate(p);
   const row = await env.DB.prepare('SELECT live FROM posts WHERE id=?').bind(p.id).first();
@@ -106,16 +130,7 @@ async function publish(env: Env, p: Post) {
   } else {
     messageId = (await send(env, p, p.channel)).message_id;
   }
-  // Заранее загружаем картинки для кнопок, чтобы и первое нажатие было быстрым
-  for (const b of p.buttons) {
-    const picture = b.type === 'swap' ? b.value : b.type === 'post' ? (await screen(env, b.value))?.image : '';
-    if (!picture || !env.OWNER_ID) continue;
-    try {
-      if (await env.DB.prepare('SELECT 1 FROM files WHERE name=?').bind(picture).first()) continue;
-      const m = await tg(env, 'sendPhoto', { chat_id: env.OWNER_ID, photo: 'attach://file', disable_notification: true }, picture);
-      await tg(env, 'deleteMessage', { chat_id: env.OWNER_ID, message_id: m.message_id });
-    } catch (e: any) { console.error('Предзагрузка:', e.message); }
-  }
+  await preload(env, p);
   const saved = { ...p, messageId };
   await env.DB.prepare('UPDATE posts SET draft=?, live=? WHERE id=?').bind(JSON.stringify(saved), JSON.stringify({ ...saved, current: p.image }), p.id).run();
   return saved;
