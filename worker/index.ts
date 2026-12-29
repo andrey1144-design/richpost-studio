@@ -7,17 +7,24 @@ type Env = { DB: any; ASSETS: { fetch(r: Request): Promise<Response> }; BOT_TOKE
 const hmac = (key: string | Buffer, data: string) => createHmac('sha256', key).update(data).digest();
 const hookSecret = (env: Env) => hmac(env.BOT_TOKEN!, 'webhook').toString('hex');
 
-async function tg(env: Env, method: string, body: Record<string, unknown>, image?: string) {
+async function tg(env: Env, method: string, body: Record<string, unknown>) {
   if (!env.BOT_TOKEN) throw new Error('Добавь BOT_TOKEN в секреты Cloudflare');
   const form = new FormData();
   for (const [k, v] of Object.entries(body)) if (v !== undefined) form.set(k, typeof v === 'object' ? JSON.stringify(v) : String(v));
-  // Уже загруженную картинку берём по file_id, без повторной отправки файла
-  const cached = image ? await env.DB.prepare('SELECT file_id FROM files WHERE name=?').bind(image).first() : null;
-  if (cached) for (const [k, v] of [...form.entries()]) form.set(k, String(v).replace('attach://file', cached.file_id));
-  else if (image) {
-    const row = await env.DB.prepare('SELECT type, data FROM images WHERE name=?').bind(image).first();
-    if (!row) throw new Error('Картинка не найдена, загрузи заново');
-    form.set('file', new Blob([new Uint8Array(row.data)], { type: row.type }), image);
+  // Каждое attach://имя: берём готовый file_id или прикладываем файл из базы
+  const uploaded: string[] = [], names: string[] = [];
+  for (const [k, v] of [...form.entries()]) {
+    let value = String(v);
+    for (const [ref, name] of [...value.matchAll(/attach:\/\/([\w.-]+)/g)]) {
+      names.push(name);
+      const cached = await env.DB.prepare('SELECT file_id FROM files WHERE name=?').bind(name).first();
+      if (cached) { value = value.replace(ref, cached.file_id); continue; }
+      const row = await env.DB.prepare('SELECT type, data FROM images WHERE name=?').bind(name).first();
+      if (!row) throw new Error('Картинка не найдена, загрузи заново');
+      form.set(name, new Blob([new Uint8Array(row.data)], { type: row.type }), name);
+      uploaded.push(name);
+    }
+    form.set(k, value);
   }
   const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, { method: 'POST', body: [...form.keys()].length ? form : undefined });
   const raw = await res.text();
@@ -28,19 +35,27 @@ async function tg(env: Env, method: string, body: Record<string, unknown>, image
     throw new Error(`Диагностика v3: ${method}, код ${res.status}, ответ «${raw.slice(0, 120)}», длина токена ${t.length}, формат ${shape}`);
   }
   if (!r.ok) throw new Error(r.description);
-  const sizes = r.result?.photo || r.result?.rich_message?.blocks?.find((x: any) => x.type === 'photo')?.photo;
-  if (image && !cached && sizes?.length) await env.DB.prepare('INSERT OR REPLACE INTO files VALUES(?,?)').bind(image, sizes.at(-1).file_id).run();
+  // Запоминаем file_id новых картинок (порядок фото в ответе тот же, что в запросе)
+  const photos: any[][] = r.result?.photo ? [r.result.photo] : [];
+  const walk = (x: any) => { if (x?.type === 'photo' && Array.isArray(x.photo)) photos.push(x.photo); else if (x && typeof x === 'object') Object.values(x).forEach(walk); };
+  walk(r.result?.rich_message?.blocks);
+  for (const [n, name] of names.entries()) {
+    if (uploaded.includes(name) && photos[n]?.length) await env.DB.prepare('INSERT OR REPLACE INTO files VALUES(?,?)').bind(name, photos[n].at(-1).file_id).run();
+  }
   return r.result;
 }
 
 function keyboard(id: string, buttons: Btn[]) {
   const rows: Record<number, object[]> = {};
   for (const b of buttons) {
+    // Под сообщением премиум-эмодзи идёт значком слева от названия
+    const icon = b.text.match(/!\[([^\]]+)\]\(tg:\/\/emoji\?id=(\d+)\)/);
+    const label = icon ? { text: b.text.replace(icon[0], '').trim() || icon[1], icon_custom_emoji_id: icon[2] } : { text: b.text };
     const action = b.type === 'url' ? { url: b.value }
       : b.type === 'mention' ? { url: `https://t.me/${b.value.replace(/^@/, '')}` }
       : b.type === 'copy' ? { copy_text: { text: b.value } }
       : { callback_data: `${id}:${b.id}` };
-    (rows[b.row] ||= []).push({ text: b.text, ...action });
+    (rows[b.row] ||= []).push({ ...label, ...action });
   }
   return { inline_keyboard: Object.keys(rows).sort((a, b) => +a - +b).map((k) => rows[+k]) };
 }
@@ -49,7 +64,7 @@ function validate(p: Post) {
   const max = p.article ? 32768 : p.image ? 1024 : 4096;
   if (p.article && [...new Set(p.buttons.map((b) => b.row))].some((r) => p.buttons.filter((b) => b.row === r).length > 8)) throw new Error('В статье максимум 8 кнопок в ряду');
   if (!p.channel.trim()) throw new Error('Укажи канал');
-  if (!p.image && !p.text.trim()) throw new Error('Пост пустой');
+  if (!p.image && !p.text.trim() && !(p.article && p.gallery?.length)) throw new Error('Пост пустой');
   if (plainLength(p.text) > max) throw new Error(`Текст длиннее ${max} символов`);
   for (const b of p.buttons) {
     if (!b.text.trim()) throw new Error('У кнопки нет названия');
@@ -60,7 +75,7 @@ function validate(p: Post) {
   }
 }
 
-const media = (p: Post) => ({ type: 'photo', media: 'attach://file', caption: toHtml(p.text), parse_mode: 'HTML' });
+const media = (p: Post) => ({ type: 'photo', media: `attach://${p.image}`, caption: toHtml(p.text), parse_mode: 'HTML' });
 
 async function save(env: Env, p: Post) {
   p.id ||= crypto.randomUUID().slice(0, 12);
@@ -73,16 +88,16 @@ async function save(env: Env, p: Post) {
 // Изменить уже отправленное сообщение: статья или обычный пост
 function update(env: Env, p: Post, chat_id: string | number, message_id: number, image: string) {
   const at = { chat_id, message_id };
-  if (p.article) return tg(env, 'editMessageText', { ...at, rich_message: article(p) }, image || undefined);
+  if (p.article) return tg(env, 'editMessageText', { ...at, rich_message: article({ ...p, image }) });
   const base = { ...at, reply_markup: keyboard(p.id!, p.buttons) };
-  if (image) return tg(env, 'editMessageMedia', { ...base, media: media(p) }, image);
+  if (image) return tg(env, 'editMessageMedia', { ...base, media: media({ ...p, image }) });
   return tg(env, 'editMessageText', { ...base, text: toHtml(p.text), parse_mode: 'HTML' });
 }
 
 function send(env: Env, p: Post, chat_id: string | number, ephemeral_message_parameters?: object) {
-  if (p.article) return tg(env, 'sendRichMessage', { chat_id, ephemeral_message_parameters, rich_message: article(p) }, p.image || undefined);
+  if (p.article) return tg(env, 'sendRichMessage', { chat_id, ephemeral_message_parameters, rich_message: article(p) });
   const base = { chat_id, ephemeral_message_parameters, parse_mode: 'HTML', reply_markup: keyboard(p.id!, p.buttons) };
-  return p.image ? tg(env, 'sendPhoto', { ...base, caption: toHtml(p.text), photo: 'attach://file' }, p.image)
+  return p.image ? tg(env, 'sendPhoto', { ...base, caption: toHtml(p.text), photo: `attach://${p.image}` })
     : tg(env, 'sendMessage', { ...base, text: toHtml(p.text) });
 }
 
@@ -96,7 +111,7 @@ async function preload(env: Env, root: Post) {
   if (!env.OWNER_ID) return;
   const queue = [root], seen = new Set([root.id]), pictures = new Set<string>();
   for (const p of queue) {
-    if (p !== root && p.image) pictures.add(p.image);
+    if (p !== root) for (const x of [p.image, ...(p.gallery || [])]) if (x) pictures.add(x);
     for (const b of p.buttons) {
       if (b.type === 'swap' && b.value) pictures.add(b.value);
       if (b.type === 'post' && !seen.has(b.value)) {
@@ -109,7 +124,7 @@ async function preload(env: Env, root: Post) {
   for (const picture of pictures) {
     try {
       if (await env.DB.prepare('SELECT 1 FROM files WHERE name=?').bind(picture).first()) continue;
-      const m = await tg(env, 'sendPhoto', { chat_id: env.OWNER_ID, photo: 'attach://file', disable_notification: true }, picture);
+      const m = await tg(env, 'sendPhoto', { chat_id: env.OWNER_ID, photo: `attach://${picture}`, disable_notification: true });
       await tg(env, 'deleteMessage', { chat_id: env.OWNER_ID, message_id: m.message_id });
     } catch (e: any) { console.error('Предзагрузка:', e.message); }
   }
@@ -137,6 +152,12 @@ async function publish(env: Env, p: Post) {
 }
 
 async function onStart(env: Env, m: any) {
+  const found = (m.entities || []).filter((e: any) => e.type === 'custom_emoji');
+  if (m.chat.type === 'private' && found.length && String(m.from.id) === env.OWNER_ID) {
+    const codes = found.map((e: any) => `<code>![${m.text.slice(e.offset, e.offset + e.length)}](tg://emoji?id=${e.custom_emoji_id})</code>`);
+    await tg(env, 'sendMessage', { chat_id: m.chat.id, parse_mode: 'HTML', text: `Нажми на код, чтобы скопировать:\n\n${codes.join('\n\n')}` });
+    return;
+  }
   if (m.chat.type !== 'private' || !m.text?.startsWith('/start')) return;
   const p = await screen(env, m.text.split(' ')[1] || '');
   if (p) await send(env, p, m.chat.id);
@@ -145,9 +166,9 @@ async function onStart(env: Env, m: any) {
 
 // Изменить личную копию, которую видит только один человек
 function updateOwn(env: Env, p: Post, at: object, image: string) {
-  if (p.article) return tg(env, 'editEphemeralMessageText', { ...at, rich_message: article(p) }, image || undefined);
+  if (p.article) return tg(env, 'editEphemeralMessageText', { ...at, rich_message: article({ ...p, image }) });
   const base = { ...at, reply_markup: keyboard(p.id!, p.buttons) };
-  if (image) return tg(env, 'editEphemeralMessageMedia', { ...base, media: media(p) }, image);
+  if (image) return tg(env, 'editEphemeralMessageMedia', { ...base, media: media({ ...p, image }) });
   return tg(env, 'editEphemeralMessageText', { ...base, text: toHtml(p.text), parse_mode: 'HTML' });
 }
 
@@ -202,6 +223,7 @@ async function init(env: Env) {
   await env.DB.batch([
     env.DB.prepare('CREATE TABLE IF NOT EXISTS posts(id TEXT PRIMARY KEY, draft TEXT, live TEXT)'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS images(name TEXT PRIMARY KEY, type TEXT, data BLOB)'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS emojis(id TEXT PRIMARY KEY, pack TEXT, alt TEXT, thumb TEXT)'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS states(k TEXT PRIMARY KEY, current TEXT)'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS files(name TEXT PRIMARY KEY, file_id TEXT)'),
   ]);
@@ -219,6 +241,20 @@ async function handle(req: Request, env: Env, ctx: { waitUntil(p: Promise<unknow
     if (u.callback_query) ctx.waitUntil(onCallback(env, u.callback_query).catch((e) => console.error(e.message)));
     return json({});
   }
+  // Миниатюры эмодзи: берём у Telegram один раз и храним в базе
+  if (path.startsWith('/uploads/tg-')) {
+    const thumb = path.slice(12), name = `tg-${thumb}`;
+    let row = await env.DB.prepare('SELECT type, data FROM images WHERE name=?').bind(name).first();
+    if (!row) {
+      if (!(await env.DB.prepare('SELECT 1 FROM emojis WHERE thumb=?').bind(thumb).first())) return new Response('', { status: 404 });
+      const file = await tg(env, 'getFile', { file_id: thumb });
+      const got = await fetch(`https://api.telegram.org/file/bot${env.BOT_TOKEN}/${file.file_path}`);
+      if (!got.ok) return new Response('', { status: 404 });
+      row = { type: file.file_path.endsWith('.jpg') ? 'image/jpeg' : 'image/webp', data: await got.arrayBuffer() };
+      await env.DB.prepare('INSERT OR REPLACE INTO images VALUES(?,?,?)').bind(name, row.type, row.data).run();
+    }
+    return new Response(new Uint8Array(row.data), { headers: { 'content-type': row.type, 'cache-control': 'public, max-age=604800' } });
+  }
   if (path.startsWith('/uploads/')) {
     const row = await env.DB.prepare('SELECT type, data FROM images WHERE name=?').bind(path.slice(9)).first();
     return row ? new Response(new Uint8Array(row.data), { headers: { 'content-type': row.type } }) : new Response('', { status: 404 });
@@ -231,6 +267,22 @@ async function handle(req: Request, env: Env, ctx: { waitUntil(p: Promise<unknow
       await tg(env, 'setChatMenuButton', { menu_button: { type: 'web_app', text: 'Студия', web_app: { url: url.origin } } });
     }
     return json({ name: me.username });
+  }
+  if (path === '/api/emoji' && req.method === 'GET') return json((await env.DB.prepare('SELECT * FROM emojis ORDER BY rowid').all()).results);
+  if (path === '/api/emoji') {
+    const { link } = (await req.json()) as { link: string };
+    const pack = String(link).trim().replace(/^.*addemoji\//, '').split(/[?/#]/)[0];
+    if (!/^\w+$/.test(pack)) throw new Error('Нужна ссылка вида t.me/addemoji/название');
+    const set = await tg(env, 'getStickerSet', { name: pack });
+    if (set.sticker_type !== 'custom_emoji') throw new Error('Это набор стикеров, а нужен набор эмодзи');
+    const rows = set.stickers.map((s: any) => ({ id: s.custom_emoji_id, alt: s.emoji || '⭐', thumb: s.thumbnail?.file_id || '' }));
+    // Одним запросом: у бесплатного D1 лимит запросов на вызов
+    await env.DB.prepare("INSERT OR REPLACE INTO emojis SELECT json_extract(value,'$.id'), ?1, json_extract(value,'$.alt'), json_extract(value,'$.thumb') FROM json_each(?2)").bind(pack, JSON.stringify(rows)).run();
+    return json({ pack });
+  }
+  if (path.startsWith('/api/emoji/') && req.method === 'DELETE') {
+    await env.DB.prepare('DELETE FROM emojis WHERE pack=?').bind(path.slice(11)).run();
+    return json({});
   }
   if (path === '/api/upload') {
     const type = req.headers.get('content-type') || '';
