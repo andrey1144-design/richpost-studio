@@ -92,6 +92,11 @@ const photo = (name: string) => ({ type: 'photo', photo: { type: 'photo', media:
 export function article(p: Post) {
   const rows = [...new Set(p.buttons.map((b) => b.row))].sort((a, b) => a - b)
     .map((r) => ({ type: 'buttons', align: 'center', buttons: p.buttons.filter((b) => b.row === r).map((b) => button(p.id!, b)) }));
+  // Статья, присланная боту: её блоки не трогаем, только добавляем кнопки
+  if (p.blocks) {
+    const at = p.under ? p.blocks.findIndex((b) => ['photo', 'video', 'animation', 'collage', 'slideshow'].includes(b.type)) + 1 : 0;
+    return { blocks: at ? [...p.blocks.slice(0, at), ...rows, ...p.blocks.slice(at)] : [...p.blocks, ...rows] };
+  }
   const text = textBlocks(p.text, p.center);
   const gallery = p.gallery?.length ? [{ type: p.galleryType || 'collage', blocks: p.gallery.map(photo) }] : [];
   return { blocks: [...(p.image ? [photo(p.image)] : []), ...gallery, ...(p.under ? [...rows, ...text] : [...text, ...rows])] };

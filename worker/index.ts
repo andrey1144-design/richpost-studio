@@ -2,6 +2,7 @@ import { createHmac } from 'node:crypto';
 import type { Btn, Post } from '../shared/types.ts';
 import { toHtml, plainLength } from '../shared/markdown.ts';
 import { article } from '../shared/rich.ts';
+import { toInput, firstWords } from '../shared/incoming.ts';
 
 type Env = { DB: any; ASSETS: { fetch(r: Request): Promise<Response> }; BOT_TOKEN?: string; OWNER_ID?: string; ADMIN_KEY?: string };
 const hmac = (key: string | Buffer, data: string) => createHmac('sha256', key).update(data).digest();
@@ -64,7 +65,7 @@ function validate(p: Post) {
   const max = p.article ? 32768 : p.image ? 1024 : 4096;
   if (p.article && [...new Set(p.buttons.map((b) => b.row))].some((r) => p.buttons.filter((b) => b.row === r).length > 8)) throw new Error('В статье максимум 8 кнопок в ряду');
   if (!p.channel.trim()) throw new Error('Укажи канал');
-  if (!p.image && !p.text.trim() && !(p.article && p.gallery?.length)) throw new Error('Пост пустой');
+  if (!p.image && !p.text.trim() && !p.blocks && !(p.article && p.gallery?.length)) throw new Error('Пост пустой');
   if (plainLength(p.text) > max) throw new Error(`Текст длиннее ${max} символов`);
   for (const b of p.buttons) {
     if (!b.text.trim()) throw new Error('У кнопки нет названия');
@@ -80,7 +81,10 @@ const media = (p: Post) => ({ type: 'photo', media: `attach://${p.image}`, capti
 async function save(env: Env, p: Post) {
   p.id ||= crypto.randomUUID().slice(0, 12);
   const old = await env.DB.prepare('SELECT draft FROM posts WHERE id=?').bind(p.id).first();
-  p.messageId = old ? JSON.parse(old.draft).messageId : undefined;
+  const before: Post | null = old ? JSON.parse(old.draft) : null;
+  p.messageId = before?.messageId;
+  // Текст статьи из бота меняется только в чате: не даём мини-аппу затереть свежую версию
+  if (before?.source) Object.assign(p, { blocks: before.blocks, source: before.source, article: true });
   await env.DB.prepare('INSERT INTO posts(id,draft) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET draft=excluded.draft').bind(p.id, JSON.stringify(p)).run();
   return p;
 }
@@ -111,7 +115,7 @@ async function preload(env: Env, root: Post) {
   if (!env.OWNER_ID) return;
   const queue = [root], seen = new Set([root.id]), pictures = new Set<string>();
   for (const p of queue) {
-    if (p !== root) for (const x of [p.image, ...(p.gallery || [])]) if (x) pictures.add(x);
+    for (const x of [p.image, ...(p.gallery || [])]) if (x) pictures.add(x);
     for (const b of p.buttons) {
       if (b.type === 'swap' && b.value) pictures.add(b.value);
       if (b.type === 'post' && !seen.has(b.value)) {
@@ -151,6 +155,29 @@ async function publish(env: Env, p: Post) {
   return saved;
 }
 
+// Статья, которую владелец прислал или отредактировал в чате с ботом
+async function onArticle(env: Env, m: any, edited: boolean) {
+  const reply = (text: string) => tg(env, 'sendMessage', { chat_id: m.chat.id, text });
+  try {
+    const source = `${m.chat.id}:${m.message_id}`;
+    const blocks = toInput(m.rich_message.blocks);
+    const row = await env.DB.prepare("SELECT id, draft, live FROM posts WHERE json_extract(draft, '$.source')=?").bind(source).first();
+    if (row) {
+      const change = (j: string | null) => j && JSON.stringify({ ...JSON.parse(j), blocks });
+      await env.DB.prepare('UPDATE posts SET draft=?, live=? WHERE id=?').bind(change(row.draft), change(row.live), row.id).run();
+      await reply('Обновил. Личные копии покажут новую версию при следующем нажатии. Если это пост в канале, нажми в студии «Обновить в канале».');
+    } else if (!edited) {
+      const p: Post = { title: firstWords(m.rich_message.blocks), text: '', image: '', channel: '', buttons: [], article: true, blocks, source };
+      await send(env, p, m.chat.id); // сразу показываем, как бот повторил статью
+      await save(env, p);
+      await reply(`Сохранил «${p.title}». Выше копия от бота: сравни с оригиналом. Дальше открой студию.`);
+    }
+  } catch (e: any) {
+    console.error('Статья:', e.message);
+    await reply(`Не получилось принять статью: ${e.message}`);
+  }
+}
+
 async function onStart(env: Env, m: any) {
   const found = (m.entities || []).filter((e: any) => e.type === 'custom_emoji');
   if (m.chat.type === 'private' && found.length && String(m.from.id) === env.OWNER_ID) {
@@ -172,16 +199,42 @@ function updateOwn(env: Env, p: Post, at: object, image: string) {
   return tg(env, 'editEphemeralMessageText', { ...base, text: toHtml(p.text), parse_mode: 'HTML' });
 }
 
+// Отправка поста в любой чат через @бота
+async function onInline(env: Env, q: any) {
+  const results: object[] = [];
+  if (String(q.from.id) === env.OWNER_ID) {
+    const { results: rows } = await env.DB.prepare("SELECT COALESCE(live, draft) AS j FROM posts WHERE id=?1 OR ?1='' OR instr(draft, ?1) ORDER BY rowid DESC LIMIT 5").bind(q.query.trim()).all();
+    for (const row of rows) {
+      const p: Post = JSON.parse(row.j);
+      await preload(env, p); // в inline можно только уже загруженные в Telegram картинки
+      const base = { id: p.id, title: p.title || 'Без названия', description: p.text.slice(0, 80) };
+      if (p.article) {
+        let json = JSON.stringify(article(p));
+        for (const [ref, name] of [...json.matchAll(/attach:\/\/([\w.-]+)/g)]) {
+          const f = await env.DB.prepare('SELECT file_id FROM files WHERE name=?').bind(name).first();
+          if (f) json = json.replace(ref, f.file_id);
+        }
+        if (!json.includes('attach://')) results.push({ ...base, type: 'article', input_message_content: { rich_message: JSON.parse(json) } });
+      } else if (p.image) {
+        const f = await env.DB.prepare('SELECT file_id FROM files WHERE name=?').bind(p.image).first();
+        if (f) results.push({ ...base, type: 'photo', photo_file_id: f.file_id, caption: toHtml(p.text), parse_mode: 'HTML', reply_markup: keyboard(p.id!, p.buttons) });
+      } else results.push({ ...base, type: 'article', input_message_content: { message_text: toHtml(p.text), parse_mode: 'HTML' }, reply_markup: keyboard(p.id!, p.buttons) });
+    }
+  }
+  await tg(env, 'answerInlineQuery', { inline_query_id: q.id, results, cache_time: 0, is_personal: true });
+}
+
 async function onCallback(env: Env, q: any) {
   const answer = (text?: string) => tg(env, 'answerCallbackQuery', { callback_query_id: q.id, text });
   const [id, btnId] = String(q.data).split(':');
   const p = await screen(env, id);
   const b = p?.buttons.find((x) => x.id === btnId);
-  if (!p || !b || !q.message) return answer('Кнопка устарела');
-  const chat = q.message.chat.id, own: number | undefined = q.message.ephemeral_message_id;
-  const key = (n: number) => `${chat}:${q.from.id}:${n}`;
+  if (!p || !b || !(q.message || q.inline_message_id)) return answer('Кнопка устарела');
+  const chat = q.message?.chat.id, own: number | undefined = q.message?.ephemeral_message_id;
+  const key = (n: number | string) => `${chat}:${q.from.id}:${n}`;
   try {
-    const state = own ? await env.DB.prepare('SELECT current FROM states WHERE k=?').bind(key(own)).first() : null;
+    const ref = own || q.inline_message_id;
+    const state = ref ? await env.DB.prepare('SELECT current FROM states WHERE k=?').bind(key(ref)).first() : null;
     const current: string = state?.current || p.image;
     let shown = p, image = p.image;
     if (b.type === 'post') {
@@ -196,8 +249,19 @@ async function onCallback(env: Env, q: any) {
     }
     let target = own;
     if (own) await updateOwn(env, shown, { chat_id: chat, receiver_user_id: q.from.id, ephemeral_message_id: own }, image);
-    // Первое нажатие: личная копия встаёт на место поста, сам пост в канале не меняется
-    else target = (await send(env, { ...shown, image }, chat, { callback_query_id: q.id, replace_callback_query_message: true })).ephemeral_message_id;
+    // Первое нажатие: личная копия встаёт на место поста, сам пост не меняется
+    else try {
+      target = (await send(env, { ...shown, image }, chat, { callback_query_id: q.id, replace_callback_query_message: true })).ephemeral_message_id;
+    } catch (e: any) {
+      if (!q.inline_message_id) throw e;
+      // Там, где личная копия недоступна, меняем сам отправленный пост (видят все)
+      console.error('Личная копия:', e.message);
+      const at = { inline_message_id: q.inline_message_id }, next = { ...shown, image };
+      if (next.article) await preload(env, next), await tg(env, 'editMessageText', { ...at, rich_message: article(next) });
+      else if (image) await preload(env, next), await tg(env, 'editMessageMedia', { ...at, media: media(next), reply_markup: keyboard(next.id!, next.buttons) });
+      else await tg(env, 'editMessageText', { ...at, text: toHtml(next.text), parse_mode: 'HTML', reply_markup: keyboard(next.id!, next.buttons) });
+      await env.DB.prepare('INSERT OR REPLACE INTO states VALUES(?,?)').bind(key(q.inline_message_id), image).run();
+    }
     if (target) await env.DB.prepare('INSERT OR REPLACE INTO states VALUES(?,?)').bind(key(target), image).run();
     await answer();
   } catch (e: any) {
@@ -237,7 +301,10 @@ async function handle(req: Request, env: Env, ctx: { waitUntil(p: Promise<unknow
   if (path === '/telegram') {
     if (!env.BOT_TOKEN || req.headers.get('x-telegram-bot-api-secret-token') !== hookSecret(env)) return new Response('', { status: 403 });
     const u: any = await req.json();
-    if (u.message) ctx.waitUntil(onStart(env, u.message).catch((e) => console.error(e.message)));
+    const m = u.message || u.edited_message;
+    if (m?.rich_message && m.chat.type === 'private' && String(m.from?.id) === env.OWNER_ID) ctx.waitUntil(onArticle(env, m, !!u.edited_message).catch((e) => console.error(e.message)));
+    else if (u.message) ctx.waitUntil(onStart(env, u.message).catch((e) => console.error(e.message)));
+    if (u.inline_query) ctx.waitUntil(onInline(env, u.inline_query).catch((e) => console.error(e.message)));
     if (u.callback_query) ctx.waitUntil(onCallback(env, u.callback_query).catch((e) => console.error(e.message)));
     return json({});
   }
@@ -263,7 +330,7 @@ async function handle(req: Request, env: Env, ctx: { waitUntil(p: Promise<unknow
   if (path === '/api/bot') {
     const me = await tg(env, 'getMe', {});
     if (req.method === 'POST') {
-      await tg(env, 'setWebhook', { url: `${url.origin}/telegram`, secret_token: hookSecret(env), allowed_updates: ['callback_query', 'message'] });
+      await tg(env, 'setWebhook', { url: `${url.origin}/telegram`, secret_token: hookSecret(env), allowed_updates: ['callback_query', 'message', 'edited_message', 'inline_query'] });
       await tg(env, 'setChatMenuButton', { menu_button: { type: 'web_app', text: 'Студия', web_app: { url: url.origin } } });
     }
     return json({ name: me.username });

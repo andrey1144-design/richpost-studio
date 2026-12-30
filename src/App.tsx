@@ -5,6 +5,7 @@ import { toHtml } from '../shared/markdown.ts';
 import { api, shrink } from './api.ts';
 import Preview from './Preview.tsx';
 import Emoji from './Emoji.tsx';
+import RichInput, { type Handle } from './RichInput.tsx';
 
 const uid = () => Math.random().toString(36).slice(2, 10);
 const stored = (): string[] => { try { return JSON.parse(localStorage.getItem('channels') || '[]'); } catch { return []; } };
@@ -24,8 +25,10 @@ export default function App() {
   const [sheet, setSheet] = useState<'' | 'blocks' | 'emoji'>(''), [emojiFor, setEmojiFor] = useState('');
   const [bot, setBot] = useState(''), [msg, setMsg] = useState(''), [shown, setShown] = useState(''), [busy, setBusy] = useState(false), [sure, setSure] = useState(false);
   const [channels, setChannels] = useState(stored);
-  const area = useRef<HTMLTextAreaElement>(null), caret = useRef([0, 0]), dirty = useRef(false), queue = useRef<Promise<unknown>>(Promise.resolve());
+  const area = useRef<Handle>(null), caret = useRef([0, 0]), dirty = useRef(false), queue = useRef<Promise<unknown>>(Promise.resolve());
 
+  const [thumbs, setThumbs] = useState<Record<string, string>>({});
+  useEffect(() => { if (!sheet) api('emoji').then((l: any[]) => setThumbs(Object.fromEntries(l.filter((x) => x.thumb).map((x) => [x.id, x.thumb])))).catch(() => {}); }, [sheet]);
   const change = (fn: (p: Post) => Post) => { dirty.current = true; setPost(fn); };
   const set = (patch: Partial<Post>) => change((p) => ({ ...p, ...patch }));
   const setBtn = (id: string, patch: Partial<Btn>) => change((p) => ({ ...p, buttons: p.buttons.map((b) => (b.id === id ? { ...b, ...patch } : b)) }));
@@ -54,7 +57,7 @@ export default function App() {
     set({ text: post.text.slice(0, s) + a + post.text.slice(s, e) + b + post.text.slice(e) });
     caret.current = [s + a.length, e + a.length];
     setSheet(''); setTab('text');
-    requestAnimationFrame(() => { area.current?.focus(); area.current?.setSelectionRange(...(caret.current as [number, number])); });
+    requestAnimationFrame(() => area.current?.focus(s + a.length));
   };
   const pick = (code: string) => {
     if (!emojiFor) return insert(code);
@@ -85,7 +88,14 @@ export default function App() {
     else if (b.type === 'post') { const t = posts.find((p) => p.id === b.value); setMsg(t ? 'Откроется экран «' + (t.title || 'Без названия') + '»' : 'Экран не выбран'); }
     else setMsg(b.value ? types[b.type] + ': ' + b.value : 'Значение не заполнено');
   };
-  const keys = rows.map((r) => <div className="kb" key={r}>{post.buttons.filter((b) => b.row === r).map((b) => <button key={b.id} className={post.article ? b.style : ''} onClick={() => click(b)}>{plain(b.text) || '…'}</button>)}</div>);
+  const keys = rows.map((r) => <div className="kb" key={r}>{post.buttons.filter((b) => b.row === r).map((b) => <button key={b.id} className={post.article ? b.style : ''} onClick={() => click(b)}>{b.text ? label(b.text) : '…'}</button>)}</div>);
+  const share = () => run(async () => {
+    await save(post); dirty.current = false;
+    const tg = (window as any).Telegram?.WebApp;
+    try { tg.switchInlineQuery(post.id, ['users', 'bots', 'groups', 'channels']); }
+    catch { setMsg(`Напиши в нужном чате: @${bot} ${post.id}`); }
+  });
+  const label = (s: string) => s.split(/!\[([^\]]+)\]\(tg:\/\/emoji\?id=(\d+)\)/).map((x, i, all) => i % 3 === 0 ? x : i % 3 === 1 ? (thumbs[all[i + 1]] ? <img key={i} className="em" src={'/uploads/tg-' + thumbs[all[i + 1]]} alt={x} /> : x) : null);
   const list = posts.filter((p) => (filter === 'all' || !!p.messageId === (filter === 'sent')) && (p.title + p.text).toLowerCase().includes(query.toLowerCase()));
   const top = (title: string, back: () => void, right?: React.ReactNode) => <header><button className="icon" aria-label="Назад" onClick={back}>‹</button><div className="grow">{title}</div>{right}</header>;
 
@@ -98,34 +108,33 @@ export default function App() {
         <button className="new" onClick={() => open(blank())}><b>＋</b>Новый пост</button>
         <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Поиск" />
         <div className="seg">{([['all', 'Все'], ['draft', 'Черновики'], ['sent', 'В канале']] as const).map(([k, n]) => <button key={k} className={filter === k ? 'on' : ''} onClick={() => setFilter(k)}>{n}</button>)}</div>
-        {list.map((p) => <button className="item" key={p.id} onClick={() => open(p)}><b>{p.title || 'Без названия'}</b><span>{p.text.slice(0, 60) || (p.image ? 'Фото' : 'Пусто')}</span><small>{p.messageId ? '● В канале' : '○ Черновик'}</small></button>)}
+        {list.map((p) => <button className="item" key={p.id} onClick={() => open(p)}><b>{p.title || 'Без названия'}</b><span>{p.blocks ? 'Статья из Telegram' : p.text.slice(0, 60) || (p.image ? 'Фото' : 'Пусто')}</span><small>{p.messageId ? '● В канале' : '○ Черновик'}</small></button>)}
         {!list.length && <p>{busy ? 'Загружаю…' : 'Здесь пока пусто.'}</p>}
       </div>}
 
       {screen === 'edit' && <>
-        {top('', home, <button className="primary" disabled={busy} onClick={() => setScreen('send')}>Далее</button>)}
+        <header>
+          <button className="icon" aria-label="Назад" onClick={home}>‹</button>
+          <div className="grow"><small>● {post.messageId ? 'В канале' : 'Черновик'}</small>
+            <input className="title" value={post.title} onChange={(e) => set({ title: e.target.value })} placeholder="Без названия" /></div>
+          <button className="primary" disabled={busy} onClick={() => setScreen('send')}>Далее</button>
+        </header>
         <div className="body">
-          <input className="title" value={post.title} onChange={(e) => set({ title: e.target.value })} placeholder="Название (видно только тебе)" />
-          <div className="seg">{([['text', 'Текст'], ['keys', `Кнопки (${post.buttons.length})`], ['view', 'Вид']] as const).map(([k, n]) => <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{n}</button>)}</div>
-
-          {tab === 'text' && <>
-            <div className="line">
-              {post.image && <img className="thumb" src={'/uploads/' + post.image} alt="Основная картинка" />}
-              {file(post.image ? 'Заменить фото' : '＋ Фото', (n) => { set({ image: n }); setShown(''); })}
-              {post.image && <button onClick={() => { set({ image: '' }); setShown(''); }}>Убрать</button>}
-              {post.article && file('＋ В галерею', (n) => change((p) => ({ ...p, gallery: [...(p.gallery || []), n] })))}
-            </div>
-            {!!post.gallery?.length && post.article && <div className="line">
-              <select value={post.galleryType || 'collage'} onChange={(e) => set({ galleryType: e.target.value as Post['galleryType'] })}><option value="collage">Коллаж</option><option value="slideshow">Слайдшоу</option></select>
-              <button onClick={() => set({ gallery: [] })}>Убрать галерею ({post.gallery.length})</button></div>}
-            <textarea ref={area} value={post.text} onChange={(e) => set({ text: e.target.value })} onSelect={(e) => (caret.current = [e.currentTarget.selectionStart, e.currentTarget.selectionEnd])} placeholder="Начни писать…" />
+          {tab === 'text' && post.blocks && <div className="card"><b>Статья из Telegram</b><p>Текст, фото и видео меняй в чате с ботом: отредактируй своё сообщение. Здесь добавляются кнопки.</p></div>}
+          {tab === 'text' && !post.blocks && <>
+            {(post.image || !!post.gallery?.length) && <div className="line">
+              {post.image && <button aria-label="Убрать фото" className="chip" onClick={() => { set({ image: '' }); setShown(''); }}><img className="thumb" src={'/uploads/' + post.image} alt="" />✕</button>}
+              {post.article && !!post.gallery?.length && <><select value={post.galleryType || 'collage'} onChange={(e) => set({ galleryType: e.target.value as Post['galleryType'] })}><option value="collage">Коллаж</option><option value="slideshow">Слайдшоу</option></select>
+                <button onClick={() => set({ gallery: [] })}>Галерея: {post.gallery.length} ✕</button></>}
+            </div>}
+            <RichInput ref={area} multiline className="editor" value={post.text} thumbs={thumbs} placeholder="Начни писать или добавь фото…" onChange={(text) => set({ text })} onCaret={(a, b) => (caret.current = [a, b])} />
           </>}
 
           {tab === 'keys' && <>
             {post.buttons.map((b) => <div className="card" key={b.id}>
-              <div className="line"><input className="grow" value={b.text} onChange={(e) => setBtn(b.id, { text: e.target.value })} placeholder="Название кнопки" />
+              <div className="line"><RichInput className="grow" value={b.text} thumbs={thumbs} placeholder="Название кнопки" onChange={(text) => setBtn(b.id, { text })} />
                 <button className="icon" aria-label="Эмодзи" onClick={() => { setEmojiFor(b.id); setSheet('emoji'); }}>☺</button></div>
-              <select value={b.type} onChange={(e) => setBtn(b.id, { type: e.target.value as Btn['type'], value: '' })}>{Object.entries(types).map(([k, n]) => <option key={k} value={k}>{n}</option>)}</select>
+              <select value={b.type} onChange={(e) => setBtn(b.id, { type: e.target.value as Btn['type'], value: '' })}>{Object.entries(types).filter(([k]) => !post.blocks || (k !== 'swap' && k !== 'next')).map(([k, n]) => <option key={k} value={k}>{n}</option>)}</select>
               {b.type === 'swap' && <div className="line">{b.value && <img className="thumb" src={'/uploads/' + b.value} alt="" />}{file(b.value ? 'Другая картинка' : 'Загрузить картинку', (n) => setBtn(b.id, { value: n }))}{!b.value && <small>Без картинки вернёт основную</small>}</div>}
               {b.type === 'post' && <select value={b.value} onChange={(e) => setBtn(b.id, { value: e.target.value })}><option value="">Выбери экран</option>{posts.filter((p) => p.id !== post.id).map((p) => <option key={p.id} value={p.id}>{p.title || 'Без названия'}</option>)}</select>}
               {(b.type === 'url' || b.type === 'mention' || b.type === 'copy') && <input value={b.value} onChange={(e) => setBtn(b.id, { value: e.target.value })} placeholder={b.type === 'url' ? 'https://…' : b.type === 'mention' ? '@username' : 'Что скопировать'} />}
@@ -133,15 +142,15 @@ export default function App() {
               <div className="line"><label>Ряд <input type="number" min={1} max={20} value={b.row} onChange={(e) => setBtn(b.id, { row: +e.target.value || 1 })} /></label><span className="grow" />
                 <button onClick={() => set({ buttons: post.buttons.filter((x) => x.id !== b.id) })}>Удалить</button></div>
             </div>)}
-            <button className="primary" onClick={() => set({ buttons: [...post.buttons, { id: uid(), text: '', type: 'swap', value: '', row: (rows.at(-1) || 0) + 1 }] })}>＋ Кнопка</button>
+            <button className="primary" onClick={() => set({ buttons: [...post.buttons, { id: uid(), text: '', type: post.blocks ? 'post' : 'swap', value: '', row: (rows.at(-1) || 0) + 1 }] })}>＋ Кнопка</button>
             {!!post.buttons.length && <small>Кнопки с одним номером ряда встают рядом.</small>}
           </>}
 
           {tab === 'view' && <>
-            <select value={post.article ? '1' : ''} disabled={!!post.messageId} onChange={(e) => set({ article: !!e.target.value })}><option value="1">Статья (кнопки внутри)</option><option value="">Обычный пост</option></select>
+            <select value={post.article ? '1' : ''} disabled={!!post.messageId || !!post.blocks} onChange={(e) => set({ article: !!e.target.value })}><option value="1">Статья (кнопки внутри)</option><option value="">Обычный пост</option></select>
             {post.article && <div className="line"><label><input type="checkbox" checked={!!post.under} onChange={(e) => set({ under: e.target.checked })} /> Кнопки под картинкой</label><label><input type="checkbox" checked={!!post.center} onChange={(e) => set({ center: e.target.checked })} /> Текст по центру</label></div>}
             <div className="bubble">
-              {post.article ? <Preview blocks={article({ ...post, image: shown || post.image }).blocks} row={(n) => keys[n]} /> : <>
+              {post.article ? <Preview thumbs={thumbs} blocks={article({ ...post, image: shown || post.image }).blocks} row={(n) => keys[n]} /> : <>
                 {post.image && <img src={'/uploads/' + (shown || post.image)} alt="Картинка поста" />}
                 <div className="text" onClick={(e) => e.preventDefault()} dangerouslySetInnerHTML={{ __html: toHtml(post.text) }} />
               </>}
@@ -149,11 +158,21 @@ export default function App() {
             {!post.article && keys}
           </>}
         </div>
-        {tab === 'text' && <footer onPointerDown={(e) => e.preventDefault()}>
-          {post.article && <button className="primary" onClick={() => setSheet('blocks')}>＋ Блок</button>}
-          <button onClick={() => { setEmojiFor(''); setSheet('emoji'); }}>☺</button>
-          {marks.map(([n, a, b]) => <button key={n} onClick={() => insert(a, b)}>{n}</button>)}
-        </footer>}
+        <footer>
+          <div className="tools" onPointerDown={(e) => e.preventDefault()}>
+            <button className={tab === 'text' ? 'on' : ''} onClick={() => setTab('text')}>Текст</button>
+            {!post.blocks && <>
+              {post.article && <button onClick={() => setSheet('blocks')}>＋ Блок</button>}
+              {file('🖼 Фото', (n) => { set({ image: n }); setShown(''); setTab('text'); })}
+              {post.article && file('▦ Галерея', (n) => { change((p) => ({ ...p, gallery: [...(p.gallery || []), n] })); setTab('text'); })}
+              <button onClick={() => { setEmojiFor(''); setSheet('emoji'); }}>☺ Эмодзи</button>
+            </>}
+            <button className={tab === 'keys' ? 'on' : ''} onClick={() => setTab('keys')}>⊞ Кнопки {post.buttons.length || ''}</button>
+            <button className={tab === 'view' ? 'on' : ''} onClick={() => setTab('view')}>◉ Вид</button>
+            {!post.blocks && marks.map(([n, a, b]) => <button key={n} onClick={() => insert(a, b)}>{n}</button>)}
+          </div>
+          <button className="icon" aria-label="Скрыть клавиатуру" onClick={() => (document.activeElement as HTMLElement)?.blur()}>⌨</button>
+        </footer>
       </>}
 
       {screen === 'send' && <>
@@ -164,8 +183,9 @@ export default function App() {
             {!post.messageId && !!channels.length && <div className="line">{channels.map((c) => <button key={c} className={post.channel === c ? 'on' : ''} onClick={() => set({ channel: c })}>{c}</button>)}</div>}
           </div>
           <div className="card"><h2>2. Проверка</h2><button disabled={busy} onClick={() => publish('preview')}>Прислать мне в чат с ботом</button></div>
+          <div className="card"><h2>Отправить в любой чат</h2><button disabled={busy} onClick={share}>Выбрать чат</button><small>Избранное, личка, группа или канал. Отправится «через бота», и кнопки останутся рабочими.</small></div>
           <div className="card"><h2>3. Публикация</h2><button className="primary" disabled={busy} onClick={() => publish('publish')}>{busy ? 'Подожди…' : post.messageId ? 'Обновить в канале' : 'Опубликовать'}</button></div>
-          <button disabled={busy} onClick={() => run(async () => { const copy = { ...post, id: uid(), messageId: undefined, title: (post.title || 'Без названия') + ' (копия)' }; await save(copy); await refresh(); open(copy); })}>Создать копию</button>
+          <button disabled={busy} onClick={() => run(async () => { const copy = { ...post, source: undefined, id: uid(), messageId: undefined, title: (post.title || 'Без названия') + ' (копия)' }; await save(copy); await refresh(); open(copy); })}>Создать копию</button>
           <button disabled={busy} className={sure ? 'danger' : ''} onClick={() => sure ? run(async () => { dirty.current = false; await queue.current.catch(() => {}); await api('posts/' + post.id, { method: 'DELETE' }); await refresh(); setScreen('list'); }) : setSure(true)}>{sure ? 'Точно удалить? Кнопки в канале перестанут работать' : 'Удалить пост'}</button>
         </div>
       </>}
